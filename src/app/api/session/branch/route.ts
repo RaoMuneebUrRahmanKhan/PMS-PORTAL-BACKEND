@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { prisma } from "@/lib/prisma";
+import { createSupabaseAdminClient } from "@/lib/supabase/server";
 import { assertBranchAccess, requireAuth } from "@/lib/permissions";
 import { extractRequestMeta, recordAuditLog } from "@/lib/audit";
 import { ForbiddenError, handleApiError } from "@/lib/errors";
@@ -26,13 +26,14 @@ export async function POST(request: Request) {
       await assertBranchAccess(ctx, branchId);
     }
 
-    await prisma.userSession.update({
-      where: { id: ctx.sessionId },
-      data: {
-        activeBranchId: branchId,
-        lastActiveAt: new Date(),
-      },
-    });
+    const supabase = createSupabaseAdminClient();
+    await supabase
+      .from("user_sessions")
+      .update({
+        active_branch_id: branchId,
+        last_active_at: new Date().toISOString(),
+      })
+      .eq("id", ctx.sessionId);
 
     const targetBranch = branchId
       ? ctx.authorizedBranches.find((b) => b.id === branchId)

@@ -1,6 +1,5 @@
 import { NextResponse } from "next/server";
 import { ZodError } from "zod";
-import { Prisma } from "@prisma/client";
 
 export class AppError extends Error {
   public readonly statusCode: number;
@@ -78,8 +77,9 @@ export function handleApiError(error: unknown) {
     );
   }
 
-  if (error instanceof Prisma.PrismaClientKnownRequestError) {
-    if (error.code === "P2002") {
+  if (typeof error === "object" && error !== null && "code" in error) {
+    const pgCode = (error as { code?: string }).code;
+    if (pgCode === "23505") {
       return NextResponse.json(
         {
           error: {
@@ -90,7 +90,7 @@ export function handleApiError(error: unknown) {
         { status: 409 }
       );
     }
-    if (error.code === "P2025") {
+    if (pgCode === "PGRST116") {
       return NextResponse.json(
         {
           error: {

@@ -24,7 +24,7 @@ import {
   CalendarRange,
   Calendar as CalendarIcon,
 } from "lucide-react";
-import type { AppointmentStatus, AppointmentTypeCode } from "@prisma/client";
+import type { AppointmentStatus, AppointmentTypeCode } from "@/types/enums";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -254,7 +254,17 @@ export function AppointmentsManager({
   const [loadingSlots, setLoadingSlots] = React.useState(false);
   const [bookingSubmitting, setBookingSubmitting] = React.useState(false);
   const [bookError, setBookError] = React.useState<string | null>(null);
-  const [patientQuery, setPatientQuery] = React.useState("");
+  const [patientsList, setPatientsList] = React.useState(patientOptions);
+  const [quickPatientMode, setQuickPatientMode] = React.useState(
+    patientOptions.length === 0
+  );
+  const [showBookingNotes, setShowBookingNotes] = React.useState(false);
+  const [quickPatient, setQuickPatient] = React.useState({
+    firstName: "",
+    lastName: "",
+    phone: "",
+    gender: "PREFER_NOT_TO_SAY" as "MALE" | "FEMALE" | "OTHER" | "PREFER_NOT_TO_SAY",
+  });
 
   // Detail & action dialogs
   const [selectedApt, setSelectedApt] = React.useState<AppointmentItem | null>(null);
@@ -295,18 +305,10 @@ export function AppointmentsManager({
     }
   }, [doctorsForBookBranch, bookForm.doctorId]);
 
-  const filteredPatientsForBooking = React.useMemo(() => {
-    const q = patientQuery.trim().toLowerCase();
-    if (!q) return patientOptions.slice(0, 50);
-    return patientOptions
-      .filter(
-        (p) =>
-          p.fullName.toLowerCase().includes(q) ||
-          p.patientCode.toLowerCase().includes(q) ||
-          p.phone.toLowerCase().includes(q)
-      )
-      .slice(0, 50);
-  }, [patientOptions, patientQuery]);
+  const filteredPatientsForBooking = React.useMemo(
+    () => patientsList.slice(0, 50),
+    [patientsList]
+  );
 
   // Compute current date window for fetching
   const dateRange = React.useMemo(() => {
@@ -487,6 +489,28 @@ export function AppointmentsManager({
       scheduledStartIso = new Date(year, month - 1, day, h || 10, m || 0, 0).toISOString();
     }
 
+    if (!bookForm.branchId) {
+      setBookError("Please select a clinic branch.");
+      return;
+    }
+    if (!bookForm.doctorId) {
+      setBookError("Please select a doctor.");
+      return;
+    }
+    if (quickPatientMode) {
+      if (!quickPatient.firstName.trim() || !quickPatient.lastName.trim()) {
+        setBookError("Please enter the patient's first and last name.");
+        return;
+      }
+      if (quickPatient.phone.trim().length < 7) {
+        setBookError("Please enter a valid phone number (at least 7 digits).");
+        return;
+      }
+    } else if (!bookForm.patientId) {
+      setBookError("Please select a patient.");
+      return;
+    }
+
     if (!scheduledStartIso) {
       setBookError("Please select an available time slot.");
       return;
@@ -494,12 +518,48 @@ export function AppointmentsManager({
 
     setBookingSubmitting(true);
     try {
+      let targetPatientId = bookForm.patientId;
+
+      if (quickPatientMode) {
+        const patRes = await fetch("/api/patients", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            firstName: quickPatient.firstName.trim(),
+            lastName: quickPatient.lastName.trim(),
+            phone: quickPatient.phone.trim(),
+            dateOfBirth: "1995-01-01",
+            gender: quickPatient.gender,
+            registeredBranchId: bookForm.branchId,
+            status: "ACTIVE",
+          }),
+        });
+        const patJson = await patRes.json();
+        if (!patRes.ok) {
+          throw new Error(
+            patJson?.error?.message ??
+              "Could not register new patient. Check if phone number already exists."
+          );
+        }
+        const createdPat = patJson.patient;
+        targetPatientId = createdPat.id;
+        setPatientsList((prev) => [
+          {
+            id: createdPat.id,
+            patientCode: createdPat.patientCode,
+            fullName: `${createdPat.firstName} ${createdPat.lastName}`,
+            phone: createdPat.phone,
+          },
+          ...prev,
+        ]);
+      }
+
       const res = await fetch("/api/appointments", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           branchId: bookForm.branchId,
-          patientId: bookForm.patientId,
+          patientId: targetPatientId,
           doctorId: bookForm.doctorId,
           type: bookForm.type,
           scheduledStart: scheduledStartIso,
@@ -511,13 +571,28 @@ export function AppointmentsManager({
       });
       const json = await res.json();
       if (!res.ok) {
-        throw new Error(json?.error?.message ?? "Failed to book appointment");
+        const fieldErrors = json?.error?.details?.fieldErrors as
+          | Record<string, string[]>
+          | undefined;
+        const firstFieldMsg = fieldErrors
+          ? Object.values(fieldErrors).flat().find(Boolean)
+          : null;
+        throw new Error(
+          firstFieldMsg ?? json?.error?.message ?? "Failed to book appointment"
+        );
       }
 
       toast.success(
         `Booked ${json.appointment.appointmentCode} (${APPOINTMENT_TYPE_LABELS[bookForm.type]})`
       );
       setBookOpen(false);
+      setQuickPatientMode(false);
+      setQuickPatient({
+        firstName: "",
+        lastName: "",
+        phone: "",
+        gender: "PREFER_NOT_TO_SAY",
+      });
       await fetchAppointments();
       router.refresh();
     } catch (err) {
@@ -1243,11 +1318,11 @@ export function AppointmentsManager({
           <DialogHeader>
             <DialogTitle>
               {bookForm.isWalkIn
-                ? "Register Walk-in Appointment"
-                : "Book Dental Appointment"}
+                ? "New Walk-in Appointment"
+                : "New Appointment"}
             </DialogTitle>
             <DialogDescription>
-              Real-time slot validation prevents doctor double-booking and enforces branch-specific schedules and leave blocks.
+              Choose branch, doctor, patient, and time slot.
             </DialogDescription>
           </DialogHeader>
 
@@ -1259,10 +1334,10 @@ export function AppointmentsManager({
               </Alert>
             )}
 
-            <div className="flex items-center justify-between rounded-xl border bg-slate-50 px-3.5 py-2.5">
-              <div className="flex items-center gap-2 text-xs font-medium text-slate-800">
-                <Footprints className="h-4 w-4 text-teal-700" />
-                Walk-in Patient (Immediate Check-in)
+            <div className="flex items-center justify-between border-b border-border pb-3">
+              <div className="flex items-center gap-2 text-xs font-medium text-[#111110]">
+                <Footprints className="h-4 w-4 text-[#9B7C44]" />
+                Walk-in (Immediate Check-in)
               </div>
               <Switch
                 checked={bookForm.isWalkIn}
@@ -1274,7 +1349,7 @@ export function AppointmentsManager({
 
             <div className="grid gap-3 sm:grid-cols-2">
               <div className="space-y-1.5">
-                <Label>Clinic Branch *</Label>
+                <Label>Branch</Label>
                 <Select
                   value={bookForm.branchId}
                   onValueChange={(v) =>
@@ -1323,35 +1398,109 @@ export function AppointmentsManager({
               </div>
             </div>
 
-            {/* Centralized Patient Picker */}
-            <div className="space-y-1.5">
-              <Label>Centralized Patient Record *</Label>
-              <Input
-                placeholder="Filter patients by name, PAT-ID, or phone..."
-                value={patientQuery}
-                onChange={(e) => setPatientQuery(e.target.value)}
-                className="h-8 text-xs mb-1.5"
-              />
-              <Select
-                value={bookForm.patientId}
-                onValueChange={(v) => setBookForm((s) => ({ ...s, patientId: v }))}
-              >
-                <SelectTrigger>
-                  <SelectValue placeholder="Select patient" />
-                </SelectTrigger>
-                <SelectContent>
-                  {filteredPatientsForBooking.map((p) => (
-                    <SelectItem key={p.id} value={p.id}>
-                      {p.fullName} ({p.patientCode}) · {p.phone}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+            {/* Patient Picker / Quick Phone Registration */}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <Label>Patient</Label>
+                <div className="inline-flex rounded-md border border-border bg-[#FAF8F4] p-0.5 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setQuickPatientMode(false);
+                      setBookError(null);
+                    }}
+                    className={cn(
+                      "rounded px-2.5 py-1 font-medium transition-colors",
+                      !quickPatientMode
+                        ? "bg-[#141413] text-[#FAF8F4]"
+                        : "text-[#57534A] hover:text-[#111110]"
+                    )}
+                  >
+                    Existing Patient
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setQuickPatientMode(true);
+                      setBookError(null);
+                    }}
+                    className={cn(
+                      "rounded px-2.5 py-1 font-medium transition-colors",
+                      quickPatientMode
+                        ? "bg-[#141413] text-[#FAF8F4]"
+                        : "text-[#57534A] hover:text-[#111110]"
+                    )}
+                  >
+                    + New Patient
+                  </button>
+                </div>
+              </div>
+              {quickPatientMode ? (
+                <div className="grid gap-2 sm:grid-cols-2">
+                  <Input
+                    placeholder="First name *"
+                    value={quickPatient.firstName}
+                    onChange={(e) =>
+                      setQuickPatient((s) => ({ ...s, firstName: e.target.value }))
+                    }
+                  />
+                  <Input
+                    placeholder="Last name *"
+                    value={quickPatient.lastName}
+                    onChange={(e) =>
+                      setQuickPatient((s) => ({ ...s, lastName: e.target.value }))
+                    }
+                  />
+                  <Input
+                    type="tel"
+                    placeholder="Phone (e.g. 03001234567) *"
+                    value={quickPatient.phone}
+                    onChange={(e) =>
+                      setQuickPatient((s) => ({ ...s, phone: e.target.value }))
+                    }
+                  />
+                  <Select
+                    value={quickPatient.gender}
+                    onValueChange={(v) =>
+                      setQuickPatient((s) => ({
+                        ...s,
+                        gender: v as typeof quickPatient.gender,
+                      }))
+                    }
+                  >
+                    <SelectTrigger>
+                      <SelectValue placeholder="Gender" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="MALE">Male</SelectItem>
+                      <SelectItem value="FEMALE">Female</SelectItem>
+                      <SelectItem value="OTHER">Other</SelectItem>
+                      <SelectItem value="PREFER_NOT_TO_SAY">Unspecified</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+              ) : (
+                <Select
+                  value={bookForm.patientId}
+                  onValueChange={(v) => setBookForm((s) => ({ ...s, patientId: v }))}
+                >
+                  <SelectTrigger>
+                    <SelectValue placeholder="Select patient" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {filteredPatientsForBooking.map((p) => (
+                      <SelectItem key={p.id} value={p.id}>
+                        {p.fullName} · {p.phone} ({p.patientCode})
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              )}
             </div>
 
-            <div className="grid gap-3 sm:grid-cols-3">
+            <div className="grid gap-3 sm:grid-cols-2">
               <div className="space-y-1.5">
-                <Label>Appointment Type *</Label>
+                <Label>Visit Type</Label>
                 <Select
                   value={bookForm.type}
                   onValueChange={(v) => {
@@ -1394,46 +1543,18 @@ export function AppointmentsManager({
                   }
                 />
               </div>
-
-              <div className="space-y-1.5">
-                <Label>Duration (min)</Label>
-                <Select
-                  value={String(bookForm.durationMinutes)}
-                  onValueChange={(v) =>
-                    setBookForm((s) => ({
-                      ...s,
-                      durationMinutes: Number(v),
-                      slotStartIso: "",
-                    }))
-                  }
-                >
-                  <SelectTrigger>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="15">15 min</SelectItem>
-                    <SelectItem value="20">20 min</SelectItem>
-                    <SelectItem value="30">30 min</SelectItem>
-                    <SelectItem value="45">45 min</SelectItem>
-                    <SelectItem value="60">60 min</SelectItem>
-                    <SelectItem value="90">90 min</SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
             </div>
 
-            {/* Available Time Slots */}
-            <div className="space-y-2 rounded-xl border bg-slate-50/70 p-3.5">
+            {/* Time Slots */}
+            <div className="space-y-2 border-t border-b border-border py-3">
               <div className="flex items-center justify-between text-xs">
-                <span className="font-semibold text-slate-700">
-                  {bookForm.isWalkIn
-                    ? "Select Available Slot or Walk-in Start Time"
-                    : "Available Time Slots *"}
+                <span className="font-medium text-[#111110]">
+                  {bookForm.isWalkIn ? "Time Slot or Walk-in Time" : "Available Time Slots"}
                 </span>
                 {loadingSlots && (
-                  <span className="inline-flex items-center gap-1 text-teal-700">
+                  <span className="inline-flex items-center gap-1 text-[#9B7C44]">
                     <Loader2 className="h-3 w-3 animate-spin" />
-                    Loading slots...
+                    Loading...
                   </span>
                 )}
               </div>
@@ -1481,12 +1602,12 @@ export function AppointmentsManager({
                           setBookForm((s) => ({ ...s, slotStartIso: slot.startIso }))
                         }
                         className={cn(
-                          "rounded-md border px-2 py-1.5 text-xs font-mono transition-all",
+                          "rounded-md border px-2 py-1.5 text-xs font-mono transition-colors",
                           selected
-                            ? "border-teal-700 bg-teal-700 text-white font-semibold"
+                            ? "border-[#141413] bg-[#141413] text-[#FAF8F4] font-semibold"
                             : slot.status === "AVAILABLE"
-                              ? "border-emerald-200 bg-white text-slate-800 hover:border-teal-400 hover:bg-teal-50"
-                              : "border-slate-200 bg-slate-100 text-slate-400 line-through cursor-not-allowed"
+                              ? "border-border bg-white text-[#111110] hover:border-[#C9A96E] hover:bg-[#FAF5EB]"
+                              : "border-border bg-[#F2EFE9] text-[#57534A]/50 line-through cursor-not-allowed"
                         )}
                       >
                         {slot.startTime}
@@ -1497,22 +1618,29 @@ export function AppointmentsManager({
               )}
             </div>
 
-            <div className="space-y-1.5">
-              <Label>Reason for Visit</Label>
-              <Input
-                placeholder="e.g. Toothache upper molar, aligner checkup..."
-                value={bookForm.reason}
-                onChange={(e) => setBookForm((s) => ({ ...s, reason: e.target.value }))}
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <Label>Reception / Clinical Notes</Label>
-              <Textarea
-                rows={2}
-                value={bookForm.notes}
-                onChange={(e) => setBookForm((s) => ({ ...s, notes: e.target.value }))}
-              />
+            <div>
+              <button
+                type="button"
+                onClick={() => setShowBookingNotes((v) => !v)}
+                className="text-xs font-medium text-[#9B7C44] hover:underline"
+              >
+                {showBookingNotes ? "Hide reason & notes" : "+ Add reason / notes (optional)"}
+              </button>
+              {showBookingNotes && (
+                <div className="mt-2.5 space-y-2.5">
+                  <Input
+                    placeholder="Reason for visit (e.g. Toothache, checkup...)"
+                    value={bookForm.reason}
+                    onChange={(e) => setBookForm((s) => ({ ...s, reason: e.target.value }))}
+                  />
+                  <Textarea
+                    rows={2}
+                    placeholder="Reception or clinical notes..."
+                    value={bookForm.notes}
+                    onChange={(e) => setBookForm((s) => ({ ...s, notes: e.target.value }))}
+                  />
+                </div>
+              )}
             </div>
 
             <DialogFooter>

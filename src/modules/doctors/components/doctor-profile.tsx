@@ -46,7 +46,7 @@ import {
   APPOINTMENT_STATUS_META,
   APPOINTMENT_TYPE_LABELS,
 } from "@/modules/appointments/status-machine";
-import type { AppointmentStatus, AppointmentTypeCode } from "@prisma/client";
+import type { AppointmentStatus, AppointmentTypeCode } from "@/types/enums";
 
 const DAY_NAMES = [
   "Sunday",

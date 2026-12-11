@@ -4,7 +4,7 @@ import { authConfig } from "@/lib/auth.config";
 
 const { auth } = NextAuth(authConfig);
 
-const PUBLIC_PATHS = ["/login", "/forgot-password"];
+const PUBLIC_PATHS = ["/login", "/signup", "/forgot-password"];
 
 export default auth((req) => {
   const { pathname } = req.nextUrl;
@@ -14,6 +14,8 @@ export default auth((req) => {
     pathname.startsWith("/api/auth") ||
     pathname === "/api/health" ||
     pathname.startsWith("/_next") ||
+    pathname.startsWith("/videos") ||
+    pathname.startsWith("/images") ||
     pathname === "/favicon.ico"
   ) {
     return NextResponse.next();
@@ -53,5 +55,5 @@ export default auth((req) => {
 });
 
 export const config = {
-  matcher: ["/((?!_next/static|_next/image|favicon.ico|.*\\.(?:svg|png|jpg|jpeg|gif|webp)$).*)"],
+  matcher: ["/((?!_next/static|_next/image|favicon.ico|.*\\.(?:svg|png|jpg|jpeg|gif|webp|mp4|webm)$).*)"],
 };

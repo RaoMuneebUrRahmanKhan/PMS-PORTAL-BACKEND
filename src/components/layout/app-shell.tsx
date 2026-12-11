@@ -2,6 +2,7 @@
 
 import * as React from "react";
 import Link from "next/link";
+import Image from "next/image";
 import { usePathname, useRouter } from "next/navigation";
 import { signOut } from "next-auth/react";
 import { toast } from "sonner";
@@ -23,13 +24,13 @@ import {
   Boxes,
   Receipt,
   BarChart3,
+  Bell,
   Menu,
   X,
   LogOut,
   ChevronDown,
   Globe,
   Check,
-  Sparkles,
   Loader2,
 } from "lucide-react";
 import { cn, getInitials } from "@/lib/utils";
@@ -64,6 +65,7 @@ const ICON_MAP = {
   Boxes,
   Receipt,
   BarChart3,
+  Bell,
 };
 
 interface AppShellProps {
@@ -149,10 +151,10 @@ export function AppShell({ authContext, children }: AppShellProps) {
         href={item.href}
         onClick={onSelect}
         className={cn(
-          "group flex items-center justify-between gap-2 rounded-lg px-3 py-2 text-sm font-medium transition-all",
+          "group flex items-center justify-between gap-2 rounded-md px-3 py-2 text-sm font-medium transition-colors",
           isActive
-            ? "bg-teal-50 text-teal-800 shadow-[inset_0_0_0_1px_rgba(13,148,136,0.18)]"
-            : "text-slate-600 hover:bg-slate-100 hover:text-slate-900"
+            ? "bg-[#C9A96E]/15 text-[#DFC38C] border border-[#C9A96E]/30"
+            : "text-[#FAF8F4]/70 hover:bg-white/5 hover:text-[#FAF8F4] border border-transparent"
         )}
       >
         <span className="flex items-center gap-2.5 min-w-0">
@@ -160,33 +162,35 @@ export function AppShell({ authContext, children }: AppShellProps) {
             className={cn(
               "h-4 w-4 shrink-0 transition-colors",
               isActive
-                ? "text-teal-700"
-                : "text-slate-400 group-hover:text-slate-600"
+                ? "text-[#DFC38C]"
+                : "text-[#FAF8F4]/45 group-hover:text-[#DFC38C]"
             )}
           />
           <span className="truncate">{item.label}</span>
         </span>
-        {item.phase > 1 && (
-          <span className="rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide bg-slate-100 text-slate-500">
-            P{item.phase}
-          </span>
-        )}
       </Link>
     );
   }
 
   const sidebarContent = (onSelect?: () => void) => (
-    <div className="flex h-full flex-col bg-white">
-      <div className="flex h-16 items-center gap-3 border-b px-5">
-        <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-teal-600 to-teal-800 text-white shadow-sm">
-          <Sparkles className="h-5 w-5" />
+    <div className="flex h-full flex-col bg-[#141413] text-[#FAF8F4]">
+      <div className="flex h-16 items-center gap-3 border-b border-[#C9A96E]/20 px-5">
+        <div className="relative h-9 w-9 shrink-0 overflow-hidden rounded-[18%] border border-[#C9A96E]/50 bg-[#090908]">
+          <Image
+            src="/images/davinci-logo.jpg"
+            alt="DaVinci Dental"
+            fill
+            sizes="36px"
+            className="object-cover"
+            priority
+          />
         </div>
         <div className="min-w-0">
-          <div className="text-sm font-bold tracking-tight text-slate-900 truncate">
+          <div className="font-heading text-sm font-medium uppercase tracking-[0.16em] text-[#FAF8F4] truncate">
             DaVinci Dental
           </div>
-          <div className="text-[11px] font-medium text-teal-700 truncate">
-            Clinic Operations PMS
+          <div className="text-[10px] uppercase tracking-[0.14em] text-[#DFC38C]/80 truncate">
+            Clinical Operations
           </div>
         </div>
       </div>
@@ -194,7 +198,7 @@ export function AppShell({ authContext, children }: AppShellProps) {
       <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-5">
         {visibleGroups.map((group) => (
           <div key={group.id} className="space-y-1">
-            <div className="px-3 pb-1 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+            <div className="px-3 pb-1 text-[10px] font-medium uppercase tracking-[0.16em] text-[#C9A96E]/70">
               {group.label}
             </div>
             {group.items.map((item) => renderNavItem(item, onSelect))}
@@ -202,20 +206,12 @@ export function AppShell({ authContext, children }: AppShellProps) {
         ))}
       </nav>
 
-      <div className="border-t p-3">
-        <div className="rounded-xl bg-slate-50 border border-slate-200/70 p-3 space-y-1">
-          <div className="flex items-center justify-between">
-            <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-              Platform Status
-            </span>
-            <Badge variant="success" className="text-[10px] px-1.5 py-0">
-              Phase 1–2 Live
-            </Badge>
-          </div>
-          <p className="text-xs text-slate-600 truncate">
+      <div className="border-t border-[#C9A96E]/20 p-3">
+        <div className="rounded-lg bg-[#090908] border border-[#C9A96E]/20 p-3 space-y-1">
+          <p className="text-xs font-medium text-[#FAF8F4] truncate">
             {authContext.organizationName}
           </p>
-          <p className="text-[11px] text-slate-400">
+          <p className="text-[11px] tabular-nums text-[#FAF8F4]/55">
             {authContext.currency} · {authContext.timezone}
           </p>
         </div>
@@ -226,7 +222,7 @@ export function AppShell({ authContext, children }: AppShellProps) {
   return (
     <div className="min-h-screen flex bg-background">
       {/* Desktop Sidebar */}
-      <aside className="hidden lg:fixed lg:inset-y-0 lg:left-0 lg:z-30 lg:block lg:w-64 lg:border-r lg:bg-white">
+      <aside className="hidden lg:fixed lg:inset-y-0 lg:left-0 lg:z-30 lg:block lg:w-64 lg:border-r lg:border-[#C9A96E]/20 lg:bg-[#141413]">
         {sidebarContent()}
       </aside>
 
@@ -234,14 +230,14 @@ export function AppShell({ authContext, children }: AppShellProps) {
       {mobileOpen && (
         <div className="fixed inset-0 z-50 lg:hidden">
           <div
-            className="fixed inset-0 bg-slate-950/50 backdrop-blur-[2px]"
+            className="fixed inset-0 bg-[#090908]/60 backdrop-blur-[2px]"
             onClick={() => setMobileOpen(false)}
           />
-          <div className="fixed inset-y-0 left-0 w-72 max-w-[85vw] bg-white shadow-2xl">
+          <div className="fixed inset-y-0 left-0 w-72 max-w-[85vw] bg-[#141413] shadow-2xl">
             <button
               type="button"
               onClick={() => setMobileOpen(false)}
-              className="absolute right-3 top-4 rounded-lg p-1.5 text-slate-500 hover:bg-slate-100"
+              className="absolute right-3 top-4 rounded-lg p-1.5 text-[#FAF8F4]/70 hover:bg-white/10"
               aria-label="Close navigation"
             >
               <X className="h-5 w-5" />
@@ -254,7 +250,7 @@ export function AppShell({ authContext, children }: AppShellProps) {
       {/* Main Content Wrapper */}
       <div className="flex flex-1 flex-col lg:pl-64 min-w-0">
         {/* Top Header */}
-        <header className="sticky top-0 z-20 flex h-16 items-center justify-between gap-3 border-b bg-white/90 px-4 sm:px-6 backdrop-blur-md">
+        <header className="sticky top-0 z-20 flex h-16 items-center justify-between gap-3 border-b border-border bg-[#FAF8F4]/90 px-4 sm:px-6 backdrop-blur-md">
           <div className="flex items-center gap-3 min-w-0">
             <Button
               variant="ghost"
@@ -271,18 +267,18 @@ export function AppShell({ authContext, children }: AppShellProps) {
               <DropdownMenuTrigger asChild>
                 <Button
                   variant="outline"
-                  className="h-9 gap-2 max-w-[280px] sm:max-w-[340px] justify-between border-slate-200 bg-slate-50/70 hover:bg-slate-100"
+                  className="h-9 gap-2 max-w-[280px] sm:max-w-[340px] justify-between border-border bg-white hover:bg-[#FAF5EB]"
                   disabled={switchingBranch}
                 >
                   <span className="flex items-center gap-2 min-w-0">
                     {switchingBranch ? (
-                      <Loader2 className="h-4 w-4 animate-spin text-teal-600 shrink-0" />
+                      <Loader2 className="h-4 w-4 animate-spin text-[#9B7C44] shrink-0" />
                     ) : activeBranch ? (
-                      <Building2 className="h-4 w-4 text-teal-600 shrink-0" />
+                      <Building2 className="h-4 w-4 text-[#9B7C44] shrink-0" />
                     ) : (
-                      <Globe className="h-4 w-4 text-teal-600 shrink-0" />
+                      <Globe className="h-4 w-4 text-[#9B7C44] shrink-0" />
                     )}
-                    <span className="truncate text-sm font-medium text-slate-800">
+                    <span className="truncate text-sm font-medium text-[#111110]">
                       {activeBranch
                         ? `${activeBranch.name} (${activeBranch.code})`
                         : "All Branches (Consolidated)"}
@@ -354,7 +350,7 @@ export function AppShell({ authContext, children }: AppShellProps) {
                   type="button"
                   className="flex items-center gap-2.5 rounded-xl border border-transparent p-1 pr-2 hover:border-border hover:bg-slate-50 transition-colors focus:outline-none focus:ring-2 focus:ring-ring"
                 >
-                  <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-teal-700 text-xs font-semibold text-white">
+                  <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#141413] border border-[#C9A96E]/40 text-xs font-semibold text-[#DFC38C]">
                     {getInitials(authContext.firstName, authContext.lastName)}
                   </div>
                   <div className="hidden md:block text-left">
@@ -377,7 +373,7 @@ export function AppShell({ authContext, children }: AppShellProps) {
                     <p className="text-xs text-muted-foreground truncate">
                       {authContext.email}
                     </p>
-                    <p className="text-[11px] text-teal-700 font-medium">
+                    <p className="text-[11px] text-[#9B7C44] font-medium">
                       {primaryRoleName} · {authContext.authorizedBranches.length}{" "}
                       branch{authContext.authorizedBranches.length === 1 ? "" : "es"}
                     </p>

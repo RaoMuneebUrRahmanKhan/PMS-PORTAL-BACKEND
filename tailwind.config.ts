@@ -44,14 +44,15 @@ const config: Config = {
           DEFAULT: "hsl(var(--card))",
           foreground: "hsl(var(--card-foreground))",
         },
-        clinical: {
-          50: "#effaf9",
-          100: "#d7f2ef",
-          200: "#b2e5e0",
-          500: "#0d9488",
-          600: "#0f766e",
-          700: "#115e59",
-          900: "#134e4a",
+        davinci: {
+          ivory: "#FAF8F4",
+          ink: "#111110",
+          stone: "#57534A",
+          gold: "#C9A96E",
+          "gold-light": "#DFC38C",
+          "gold-dark": "#9B7C44",
+          obsidian: "#141413",
+          noir: "#090908",
         },
       },
       borderRadius: {
@@ -60,7 +61,8 @@ const config: Config = {
         sm: "calc(var(--radius) - 4px)",
       },
       fontFamily: {
-        sans: ["var(--font-inter)", "system-ui", "-apple-system", "sans-serif"],
+        sans: ["var(--font-body)", "system-ui", "-apple-system", "sans-serif"],
+        heading: ["var(--font-heading)", "system-ui", "sans-serif"],
       },
     },
   },

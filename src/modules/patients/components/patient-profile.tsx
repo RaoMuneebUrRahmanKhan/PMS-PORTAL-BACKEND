@@ -59,7 +59,7 @@ import {
   APPOINTMENT_STATUS_META,
   APPOINTMENT_TYPE_LABELS,
 } from "@/modules/appointments/status-machine";
-import type { AppointmentStatus, AppointmentTypeCode } from "@prisma/client";
+import type { AppointmentStatus, AppointmentTypeCode } from "@/types/enums";
 
 interface MedicalHistoryJson {
   allergies?: string[];
@@ -155,8 +155,11 @@ interface BranchOption {
   name: string;
 }
 
+import type { VisitTimelineEvent } from "@/modules/dental-emr/service";
+
 interface PatientProfileProps {
   patient: PatientProfileData;
+  clinicalTimeline?: VisitTimelineEvent[];
   branchOptions: BranchOption[];
   defaultBranchId: string;
   canEdit: boolean;
@@ -172,6 +175,7 @@ function formatBytes(bytes: number): string {
 
 export function PatientProfile({
   patient: initialPatient,
+  clinicalTimeline = [],
   branchOptions,
   defaultBranchId,
   canEdit,
@@ -1056,13 +1060,50 @@ export function PatientProfile({
         <TabsContent value="visits">
           <Card>
             <CardHeader>
-              <CardTitle>Cross-Branch Visit Timeline</CardTitle>
+              <CardTitle>Cross-Branch Clinical & Visit Timeline</CardTitle>
               <CardDescription>
-                Chronological history of clinic visits across all DaVinci branches (Phase 3 will link clinical EMR notes & odontogram versions directly here).
+                Unified chronological history of clinic visits, EMR consultations, treatment plans, prescriptions, and documents across all DaVinci branches.
               </CardDescription>
             </CardHeader>
-            <CardContent>
-              {visitHistory.length === 0 ? (
+            <CardContent className="space-y-6">
+              {clinicalTimeline.length > 0 && (
+                <div className="space-y-3 border-l-2 border-[#C9A96E] pl-4 ml-2">
+                  {clinicalTimeline.map((ev) => (
+                    <div
+                      key={ev.id}
+                      className="rounded-lg border border-border bg-[#FAF8F4]/70 p-3.5 space-y-1 relative"
+                    >
+                      <span className="absolute -left-[23px] top-4 h-2.5 w-2.5 rounded-full bg-[#9B7C44] ring-4 ring-background" />
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <Badge variant="info" className="text-[10px]">
+                            {ev.kind.replace("_", " ")}
+                          </Badge>
+                          <span className="text-sm font-medium text-[#111110]">
+                            {ev.title}
+                          </span>
+                          {ev.branchCode && (
+                            <Badge variant="outline" className="font-mono text-[10px]">
+                              {ev.branchCode}
+                            </Badge>
+                          )}
+                          {ev.status && (
+                            <Badge variant="secondary" className="text-[10px]">
+                              {ev.status}
+                            </Badge>
+                          )}
+                        </div>
+                        <span className="text-xs tabular-nums text-[#57534A]">
+                          {formatDateTime(ev.occurredAt)}
+                        </span>
+                      </div>
+                      <p className="text-xs text-[#57534A]">{ev.subtitle}</p>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {visitHistory.length === 0 && clinicalTimeline.length === 0 ? (
                 <EmptyState
                   icon={CheckCircle2}
                   title="No completed or checked-in visits yet"

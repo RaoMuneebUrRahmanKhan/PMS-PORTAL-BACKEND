@@ -1,18 +1,27 @@
-import type { AppointmentStatus, AppointmentTypeCode, Prisma } from "@prisma/client";
-import { prisma } from "@/lib/prisma";
-import { nextSequenceCode, recordAuditLog, type RequestMeta } from "@/lib/audit";
+import crypto from "node:crypto";
+import { createSupabaseAdminClient } from "@/lib/supabase/server";
+import { recordAuditLog, type RequestMeta } from "@/lib/audit";
 import {
   assertBranchAccess,
   resolveScopedBranchIds,
   type AuthContext,
 } from "@/lib/permissions-core";
 import { ConflictError, NotFoundError, ValidationError } from "@/lib/errors";
+import { dispatchNotification } from "@/modules/notifications/service";
+import type { AppointmentStatus, AppointmentTypeCode } from "@/types/enums";
 import {
   DEFAULT_TYPE_DURATIONS,
   isTerminalAppointmentStatus,
   validateStatusTransition,
 } from "./status-machine";
-import { generateDayTimeSlots, parseHHMM } from "./slots";
+import {
+  DEFAULT_CLINIC_TIMEZONE,
+  generateDayTimeSlots,
+  getDayBoundsInTimeZone,
+  getDayOfWeekInTimeZone,
+  getTimeInMinutesInTimeZone,
+  parseHHMM,
+} from "./slots";
 import type {
   CreateAppointmentInput,
   RescheduleAppointmentInput,
@@ -31,30 +40,16 @@ export interface AppointmentListFilters {
   search?: string;
 }
 
-function getDateKey(d: Date): string {
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${y}-${m}-${day}`;
-}
-
-function getTimeInMinutes(d: Date): number {
-  return d.getHours() * 60 + d.getMinutes();
-}
-
-async function validateDoctorScheduleAndConflicts(
-  tx: Prisma.TransactionClient,
-  params: {
-    organizationId: string;
-    doctorId: string;
-    branchId: string;
-    patientId: string;
-    scheduledStart: Date;
-    scheduledEnd: Date;
-    isWalkIn: boolean;
-    excludeAppointmentId?: string;
-  }
-) {
+async function validateDoctorScheduleAndConflicts(params: {
+  organizationId: string;
+  doctorId: string;
+  branchId: string;
+  patientId: string;
+  scheduledStart: Date;
+  scheduledEnd: Date;
+  isWalkIn: boolean;
+  excludeAppointmentId?: string;
+}) {
   const {
     organizationId,
     doctorId,
@@ -66,127 +61,149 @@ async function validateDoctorScheduleAndConflicts(
     excludeAppointmentId,
   } = params;
 
-  // Acquire PostgreSQL transaction-scoped advisory lock per doctor+date
-  // Serializes concurrent booking/rescheduling requests cleanly with zero race conditions!
-  const lockKey = `davinci:apt:${doctorId}:${getDateKey(scheduledStart)}`;
-  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`;
+  const supabase = createSupabaseAdminClient();
 
-  // 1. Validate doctor assignment at this branch
-  const doctorBranch = await tx.doctorBranch.findUnique({
-    where: { doctorId_branchId: { doctorId, branchId } },
-    include: { doctor: true, branch: true },
-  });
+  const { data: doctorBranch } = await supabase
+    .from("doctor_branches")
+    .select(
+      `
+      *,
+      doctor:doctors ( id, organization_id, first_name, last_name, status ),
+      branch:branches ( id, name, timezone )
+    `
+    )
+    .eq("doctor_id", doctorId)
+    .eq("branch_id", branchId)
+    .maybeSingle();
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const doc = doctorBranch?.doctor as any;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const branch = doctorBranch?.branch as any;
 
   if (
     !doctorBranch ||
-    !doctorBranch.isActive ||
-    doctorBranch.doctor.organizationId !== organizationId
+    !doctorBranch.is_active ||
+    !doc ||
+    doc.organization_id !== organizationId
   ) {
     throw new ValidationError(
       "Selected doctor is not actively assigned to this branch."
     );
   }
-  if (doctorBranch.doctor.status !== "ACTIVE") {
+  if (doc.status !== "ACTIVE") {
     throw new ValidationError(
-      `Dr. ${doctorBranch.doctor.firstName} ${doctorBranch.doctor.lastName} is currently ${doctorBranch.doctor.status.toLowerCase()} and cannot accept appointments.`
+      `Dr. ${doc.first_name} ${doc.last_name} is currently ${doc.status.toLowerCase()} and cannot accept appointments.`
     );
   }
 
-  // 2. Check doctor leave overlap (branch-specific or all-branch leave)
-  const activeLeave = await tx.doctorLeave.findFirst({
-    where: {
-      doctorId,
-      status: "APPROVED",
-      OR: [{ branchId: null }, { branchId }],
-      startDate: { lte: scheduledEnd },
-      endDate: { gte: scheduledStart },
-    },
-  });
+  const timeZone = branch?.timezone || DEFAULT_CLINIC_TIMEZONE;
+
+  const { data: activeLeave } = await supabase
+    .from("doctor_leaves")
+    .select("leave_type")
+    .eq("doctor_id", doctorId)
+    .eq("status", "APPROVED")
+    .or(`branch_id.is.null,branch_id.eq.${branchId}`)
+    .lte("start_date", scheduledEnd.toISOString())
+    .gte("end_date", scheduledStart.toISOString())
+    .limit(1)
+    .maybeSingle();
+
   if (activeLeave) {
     throw new ConflictError(
-      `Dr. ${doctorBranch.doctor.firstName} ${doctorBranch.doctor.lastName} is on approved ${activeLeave.leaveType.toLowerCase()} leave during the selected date.`
+      `Dr. ${doc.first_name} ${doc.last_name} is on approved ${activeLeave.leave_type.toLowerCase()} leave during the selected date.`
     );
   }
 
-  // 3. Validate branch-specific weekly schedule & break window (for scheduled appointments)
   if (!isWalkIn) {
-    const dayOfWeek = scheduledStart.getDay();
-    const schedule = await tx.doctorSchedule.findUnique({
-      where: {
-        doctorId_branchId_dayOfWeek: { doctorId, branchId, dayOfWeek },
-      },
-    });
+    const dayOfWeek = getDayOfWeekInTimeZone(scheduledStart, timeZone);
+    const { data: schedule } = await supabase
+      .from("doctor_schedules")
+      .select("*")
+      .eq("doctor_id", doctorId)
+      .eq("branch_id", branchId)
+      .eq("day_of_week", dayOfWeek)
+      .maybeSingle();
 
-    if (!schedule || !schedule.isWorking) {
+    if (!schedule || !schedule.is_working) {
       throw new ValidationError(
-        `Dr. ${doctorBranch.doctor.firstName} ${doctorBranch.doctor.lastName} does not have working hours at ${doctorBranch.branch.name} on this day.`
+        `Dr. ${doc.first_name} ${doc.last_name} does not have working hours at ${branch.name} on this day.`
       );
     }
 
-    const startMin = getTimeInMinutes(scheduledStart);
-    const endMin = getTimeInMinutes(scheduledEnd);
-    const workStart = parseHHMM(schedule.startTime);
-    const workEnd = parseHHMM(schedule.endTime);
+    const startMin = getTimeInMinutesInTimeZone(scheduledStart, timeZone);
+    const endMin = getTimeInMinutesInTimeZone(scheduledEnd, timeZone);
+    const workStart = parseHHMM(schedule.start_time);
+    const workEnd = parseHHMM(schedule.end_time);
     const workStartMin = workStart.hours * 60 + workStart.minutes;
     const workEndMin = workEnd.hours * 60 + workEnd.minutes;
 
     if (startMin < workStartMin || endMin > workEndMin) {
       throw new ValidationError(
-        `Selected slot is outside Dr. ${doctorBranch.doctor.firstName} ${doctorBranch.doctor.lastName}'s ${doctorBranch.branch.name} hours (${schedule.startTime} – ${schedule.endTime}).`
+        `Selected slot is outside Dr. ${doc.first_name} ${doc.last_name}'s ${branch.name} hours (${schedule.start_time} – ${schedule.end_time}).`
       );
     }
 
-    if (schedule.breakStartTime && schedule.breakEndTime) {
-      const bStart = parseHHMM(schedule.breakStartTime);
-      const bEnd = parseHHMM(schedule.breakEndTime);
+    if (schedule.break_start_time && schedule.break_end_time) {
+      const bStart = parseHHMM(schedule.break_start_time);
+      const bEnd = parseHHMM(schedule.break_end_time);
       const bStartMin = bStart.hours * 60 + bStart.minutes;
       const bEndMin = bEnd.hours * 60 + bEnd.minutes;
       if (startMin < bEndMin && endMin > bStartMin) {
         throw new ConflictError(
-          `Selected time overlaps the doctor's scheduled break (${schedule.breakStartTime} – ${schedule.breakEndTime}).`
+          `Selected time overlaps the doctor's scheduled break (${schedule.break_start_time} – ${schedule.break_end_time}).`
         );
       }
     }
   }
 
-  // 4. Prevent doctor double-booking across ALL branches
-  const doctorConflict = await tx.appointment.findFirst({
-    where: {
-      organizationId,
-      doctorId,
-      ...(excludeAppointmentId ? { id: { not: excludeAppointmentId } } : {}),
-      status: { notIn: ["CANCELLED", "NO_SHOW"] },
-      scheduledStart: { lt: scheduledEnd },
-      scheduledEnd: { gt: scheduledStart },
-    },
-    include: { branch: { select: { name: true } } },
-  });
+  // Check doctor double-booking across all branches
+  let docConflictQuery = supabase
+    .from("appointments")
+    .select("appointment_code, branch:branches ( name )")
+    .eq("organization_id", organizationId)
+    .eq("doctor_id", doctorId)
+    .not("status", "in", '("CANCELLED","NO_SHOW")')
+    .lt("scheduled_start", scheduledEnd.toISOString())
+    .gt("scheduled_end", scheduledStart.toISOString())
+    .limit(1);
 
+  if (excludeAppointmentId) {
+    docConflictQuery = docConflictQuery.neq("id", excludeAppointmentId);
+  }
+
+  const { data: doctorConflict } = await docConflictQuery.maybeSingle();
   if (doctorConflict) {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const conflictBranch = (doctorConflict.branch as any)?.name ?? "another branch";
     throw new ConflictError(
-      `Double-booking prevented: Dr. ${doctorBranch.doctor.firstName} ${doctorBranch.doctor.lastName} already has appointment ${doctorConflict.appointmentCode} (${doctorConflict.branch.name}) overlapping this time slot.`
+      `Double-booking prevented: Dr. ${doc.first_name} ${doc.last_name} already has appointment ${doctorConflict.appointment_code} (${conflictBranch}) overlapping this time slot.`
     );
   }
 
-  // 5. Prevent overlapping bookings for the same patient
-  const patientConflict = await tx.appointment.findFirst({
-    where: {
-      organizationId,
-      patientId,
-      ...(excludeAppointmentId ? { id: { not: excludeAppointmentId } } : {}),
-      status: { notIn: ["CANCELLED", "NO_SHOW"] },
-      scheduledStart: { lt: scheduledEnd },
-      scheduledEnd: { gt: scheduledStart },
-    },
-  });
+  let patConflictQuery = supabase
+    .from("appointments")
+    .select("appointment_code")
+    .eq("organization_id", organizationId)
+    .eq("patient_id", patientId)
+    .not("status", "in", '("CANCELLED","NO_SHOW")')
+    .lt("scheduled_start", scheduledEnd.toISOString())
+    .gt("scheduled_end", scheduledStart.toISOString())
+    .limit(1);
 
+  if (excludeAppointmentId) {
+    patConflictQuery = patConflictQuery.neq("id", excludeAppointmentId);
+  }
+
+  const { data: patientConflict } = await patConflictQuery.maybeSingle();
   if (patientConflict) {
     throw new ConflictError(
-      `Patient already has an overlapping appointment (${patientConflict.appointmentCode}) during this time slot.`
+      `Patient already has an overlapping appointment (${patientConflict.appointment_code}) during this time slot.`
     );
   }
 
-  return doctorBranch;
+  return { doctorBranch, doc, branch };
 }
 
 export async function getAvailableSlots(
@@ -206,100 +223,224 @@ export async function getAvailableSlots(
     throw new ValidationError("Date must be in YYYY-MM-DD format.");
   }
 
-  const dayStart = new Date(year, month - 1, day, 0, 0, 0, 0);
-  const dayEnd = new Date(year, month - 1, day, 23, 59, 59, 999);
-  const dayOfWeek = dayStart.getDay();
+  const supabase = createSupabaseAdminClient();
+  const { data: doctorBranch } = await supabase
+    .from("doctor_branches")
+    .select(
+      `
+      *,
+      doctor:doctors ( id, status ),
+      branch:branches ( id, timezone )
+    `
+    )
+    .eq("doctor_id", params.doctorId)
+    .eq("branch_id", params.branchId)
+    .maybeSingle();
 
-  const [doctorBranch, schedule, activeLeave, bookings] = await Promise.all([
-    prisma.doctorBranch.findUnique({
-      where: {
-        doctorId_branchId: {
-          doctorId: params.doctorId,
-          branchId: params.branchId,
-        },
-      },
-      include: { doctor: true, branch: true },
-    }),
-    prisma.doctorSchedule.findUnique({
-      where: {
-        doctorId_branchId_dayOfWeek: {
-          doctorId: params.doctorId,
-          branchId: params.branchId,
-          dayOfWeek,
-        },
-      },
-    }),
-    prisma.doctorLeave.findFirst({
-      where: {
-        doctorId: params.doctorId,
-        status: "APPROVED",
-        OR: [{ branchId: null }, { branchId: params.branchId }],
-        startDate: { lte: dayEnd },
-        endDate: { gte: dayStart },
-      },
-    }),
-    prisma.appointment.findMany({
-      where: {
-        organizationId: ctx.organizationId,
-        doctorId: params.doctorId,
-        ...(params.excludeAppointmentId
-          ? { id: { not: params.excludeAppointmentId } }
-          : {}),
-        status: { notIn: ["CANCELLED", "NO_SHOW"] },
-        scheduledStart: { lt: dayEnd },
-        scheduledEnd: { gt: dayStart },
-      },
-      include: {
-        patient: { select: { firstName: true, lastName: true } },
-      },
-    }),
-  ]);
-
-  if (!doctorBranch || !doctorBranch.isActive) {
+  if (!doctorBranch || !doctorBranch.is_active) {
     throw new NotFoundError("Doctor is not assigned to the selected branch.");
   }
 
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const doc = doctorBranch.doctor as any;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const branch = doctorBranch.branch as any;
+
+  const timeZone = branch?.timezone || DEFAULT_CLINIC_TIMEZONE;
+  const { dayStart, dayEnd, dayOfWeek } = getDayBoundsInTimeZone(
+    params.date,
+    timeZone
+  );
+
+  let bookingsQuery = supabase
+    .from("appointments")
+    .select(
+      `
+      id,
+      appointment_code,
+      scheduled_start,
+      scheduled_end,
+      patient:patients ( first_name, last_name )
+    `
+    )
+    .eq("organization_id", ctx.organizationId)
+    .eq("doctor_id", params.doctorId)
+    .not("status", "in", '("CANCELLED","NO_SHOW")')
+    .lt("scheduled_start", dayEnd.toISOString())
+    .gt("scheduled_end", dayStart.toISOString());
+
+  if (params.excludeAppointmentId) {
+    bookingsQuery = bookingsQuery.neq("id", params.excludeAppointmentId);
+  }
+
+  const [{ data: schedule }, { data: activeLeave }, { data: bookings }] =
+    await Promise.all([
+      supabase
+        .from("doctor_schedules")
+        .select("*")
+        .eq("doctor_id", params.doctorId)
+        .eq("branch_id", params.branchId)
+        .eq("day_of_week", dayOfWeek)
+        .maybeSingle(),
+      supabase
+        .from("doctor_leaves")
+        .select("reason")
+        .eq("doctor_id", params.doctorId)
+        .eq("status", "APPROVED")
+        .or(`branch_id.is.null,branch_id.eq.${params.branchId}`)
+        .lte("start_date", dayEnd.toISOString())
+        .gte("end_date", dayStart.toISOString())
+        .limit(1)
+        .maybeSingle(),
+      bookingsQuery,
+    ]);
+
   const slots = generateDayTimeSlots({
     dateStr: params.date,
+    timeZone,
     schedule: schedule
       ? {
-          isWorking: schedule.isWorking,
-          startTime: schedule.startTime,
-          endTime: schedule.endTime,
-          breakStartTime: schedule.breakStartTime,
-          breakEndTime: schedule.breakEndTime,
-          slotDurationMinutes: schedule.slotDurationMinutes,
+          isWorking: schedule.is_working,
+          startTime: schedule.start_time,
+          endTime: schedule.end_time,
+          breakStartTime: schedule.break_start_time,
+          breakEndTime: schedule.break_end_time,
+          slotDurationMinutes: schedule.slot_duration_minutes,
         }
       : null,
-    durationMinutes: params.durationMinutes ?? doctorBranch.slotDurationMinutes,
-    occupied: bookings.map((b) => ({
+    durationMinutes: params.durationMinutes ?? doctorBranch.slot_duration_minutes,
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    occupied: (bookings ?? []).map((b: any) => ({
       id: b.id,
-      appointmentCode: b.appointmentCode,
-      patientName: `${b.patient.firstName} ${b.patient.lastName}`,
-      start: b.scheduledStart,
-      end: b.scheduledEnd,
+      appointmentCode: b.appointment_code,
+      patientName: b.patient
+        ? `${b.patient.first_name} ${b.patient.last_name}`
+        : undefined,
+      start: new Date(b.scheduled_start),
+      end: new Date(b.scheduled_end),
     })),
-    isOnLeave: Boolean(activeLeave) || doctorBranch.doctor.status !== "ACTIVE",
+    isOnLeave: Boolean(activeLeave) || doc?.status !== "ACTIVE",
   });
 
   return {
     date: params.date,
     branchId: params.branchId,
     doctorId: params.doctorId,
-    consultationFee: doctorBranch.consultationFee,
-    isWorkingDay: Boolean(schedule?.isWorking),
+    consultationFee: doctorBranch.consultation_fee,
+    isWorkingDay: Boolean(schedule?.is_working),
     isOnLeave: Boolean(activeLeave),
     leaveReason: activeLeave?.reason ?? null,
     schedule: schedule
       ? {
-          startTime: schedule.startTime,
-          endTime: schedule.endTime,
-          breakStartTime: schedule.breakStartTime,
-          breakEndTime: schedule.breakEndTime,
-          slotDurationMinutes: schedule.slotDurationMinutes,
+          startTime: schedule.start_time,
+          endTime: schedule.end_time,
+          breakStartTime: schedule.break_start_time,
+          breakEndTime: schedule.break_end_time,
+          slotDurationMinutes: schedule.slot_duration_minutes,
         }
       : null,
     slots,
+  };
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function mapAppointmentRow(a: any) {
+  return {
+    id: a.id,
+    organizationId: a.organization_id,
+    appointmentCode: a.appointment_code,
+    branchId: a.branch_id,
+    patientId: a.patient_id,
+    doctorId: a.doctor_id,
+    appointmentTypeId: a.appointment_type_id,
+    type: a.type as AppointmentTypeCode,
+    status: a.status as AppointmentStatus,
+    isWalkIn: a.is_walk_in,
+    scheduledStart: new Date(a.scheduled_start),
+    scheduledEnd: new Date(a.scheduled_end),
+    durationMinutes: a.duration_minutes,
+    reason: a.reason,
+    notes: a.notes,
+    cancellationReason: a.cancellation_reason,
+    cancelledAt: a.cancelled_at ? new Date(a.cancelled_at) : null,
+    cancelledById: a.cancelled_by_id,
+    checkedInAt: a.checked_in_at ? new Date(a.checked_in_at) : null,
+    completedAt: a.completed_at ? new Date(a.completed_at) : null,
+    createdById: a.created_by_id,
+    createdAt: new Date(a.created_at),
+    updatedAt: new Date(a.updated_at),
+    branch: a.branch,
+    patient: a.patient
+      ? {
+          id: String(a.patient.id),
+          patientCode: String(a.patient.patient_code),
+          firstName: String(a.patient.first_name),
+          lastName: String(a.patient.last_name),
+          phone: String(a.patient.phone),
+          email: a.patient.email ?? null,
+        }
+      : {
+          id: "",
+          patientCode: "",
+          firstName: "",
+          lastName: "",
+          phone: "",
+          email: null,
+        },
+    doctor: a.doctor
+      ? {
+          id: String(a.doctor.id),
+          doctorCode: String(a.doctor.doctor_code),
+          firstName: String(a.doctor.first_name),
+          lastName: String(a.doctor.last_name),
+          specialization: String(a.doctor.specialization),
+        }
+      : {
+          id: "",
+          doctorCode: "",
+          firstName: "",
+          lastName: "",
+          specialization: "",
+        },
+    statusHistory: (
+      (a.appointment_status_history ?? []) as Array<{
+        id: string;
+        from_status: AppointmentStatus | null;
+        to_status: AppointmentStatus;
+        reason: string | null;
+        created_at: string;
+        changed_by: {
+          first_name: string;
+          last_name: string;
+          employee_code: string;
+        } | null;
+      }>
+    )
+      .sort(
+        (x, y) =>
+          new Date(y.created_at).getTime() - new Date(x.created_at).getTime()
+      )
+      .slice(0, 10)
+      .map((sh) => ({
+        id: sh.id,
+        fromStatus: sh.from_status,
+        toStatus: sh.to_status,
+        reason: sh.reason,
+        createdAt: new Date(sh.created_at),
+        changedBy: sh.changed_by
+          ? {
+              firstName: sh.changed_by.first_name,
+              lastName: sh.changed_by.last_name,
+              employeeCode: sh.changed_by.employee_code,
+            }
+          : null,
+      })),
+    patientName: a.patient
+      ? `${a.patient.first_name} ${a.patient.last_name}`
+      : "",
+    doctorName: a.doctor
+      ? `Dr. ${a.doctor.first_name} ${a.doctor.last_name}`
+      : "",
   };
 }
 
@@ -312,134 +453,107 @@ export async function listAppointments(
     filters.branchId && filters.branchId !== "ALL" ? filters.branchId : undefined
   );
 
-  const where: Prisma.AppointmentWhereInput = {
-    organizationId: ctx.organizationId,
-    ...(scopedBranchIds !== null ? { branchId: { in: scopedBranchIds } } : {}),
-  };
+  const supabase = createSupabaseAdminClient();
+  let query = supabase
+    .from("appointments")
+    .select(
+      `
+      *,
+      branch:branches ( id, code, name, city ),
+      patient:patients ( id, patient_code, first_name, last_name, phone ),
+      doctor:doctors ( id, doctor_code, first_name, last_name, specialization ),
+      appointment_status_history (
+        id,
+        from_status,
+        to_status,
+        reason,
+        created_at,
+        changed_by:users ( first_name, last_name, employee_code )
+      )
+    `
+    )
+    .eq("organization_id", ctx.organizationId)
+    .order("scheduled_start", { ascending: true })
+    .limit(300);
+
+  if (scopedBranchIds !== null) {
+    if (scopedBranchIds.length === 0) return [];
+    query = query.in("branch_id", scopedBranchIds);
+  }
 
   if (filters.doctorId && filters.doctorId !== "ALL") {
-    where.doctorId = filters.doctorId;
+    query = query.eq("doctor_id", filters.doctorId);
   }
   if (filters.patientId) {
-    where.patientId = filters.patientId;
+    query = query.eq("patient_id", filters.patientId);
   }
   if (filters.status && filters.status !== "ALL") {
-    where.status = filters.status;
+    query = query.eq("status", filters.status);
   }
   if (filters.type && filters.type !== "ALL") {
-    where.type = filters.type;
+    query = query.eq("type", filters.type);
+  }
+  if (filters.from) {
+    query = query.gte("scheduled_start", new Date(filters.from).toISOString());
+  }
+  if (filters.to) {
+    query = query.lte("scheduled_start", new Date(filters.to).toISOString());
   }
 
-  if (filters.from || filters.to) {
-    where.scheduledStart = {};
-    if (filters.from) where.scheduledStart.gte = new Date(filters.from);
-    if (filters.to) where.scheduledStart.lte = new Date(filters.to);
+  const { data: rows, error } = await query;
+  if (error) {
+    throw new Error(`Failed to list appointments: ${error.message}`);
   }
 
+  let mapped = (rows ?? []).map(mapAppointmentRow);
   if (filters.search?.trim()) {
-    const q = filters.search.trim();
-    where.OR = [
-      { appointmentCode: { contains: q, mode: "insensitive" } },
-      { reason: { contains: q, mode: "insensitive" } },
-      { patient: { firstName: { contains: q, mode: "insensitive" } } },
-      { patient: { lastName: { contains: q, mode: "insensitive" } } },
-      { patient: { patientCode: { contains: q, mode: "insensitive" } } },
-      { doctor: { firstName: { contains: q, mode: "insensitive" } } },
-      { doctor: { lastName: { contains: q, mode: "insensitive" } } },
-    ];
+    const q = filters.search.trim().toLowerCase();
+    mapped = mapped.filter(
+      (a) =>
+        a.appointmentCode.toLowerCase().includes(q) ||
+        (a.reason ?? "").toLowerCase().includes(q) ||
+        a.patientName.toLowerCase().includes(q) ||
+        (a.patient?.patientCode ?? "").toLowerCase().includes(q) ||
+        a.doctorName.toLowerCase().includes(q)
+    );
   }
 
-  const appointments = await prisma.appointment.findMany({
-    where,
-    include: {
-      branch: { select: { id: true, code: true, name: true, city: true } },
-      patient: {
-        select: {
-          id: true,
-          patientCode: true,
-          firstName: true,
-          lastName: true,
-          phone: true,
-        },
-      },
-      doctor: {
-        select: {
-          id: true,
-          doctorCode: true,
-          firstName: true,
-          lastName: true,
-          specialization: true,
-        },
-      },
-      statusHistory: {
-        orderBy: { createdAt: "desc" },
-        take: 10,
-        include: {
-          changedBy: {
-            select: { firstName: true, lastName: true, employeeCode: true },
-          },
-        },
-      },
-    },
-    orderBy: { scheduledStart: "asc" },
-    take: 300,
-  });
-
-  return appointments.map((a) => ({
-    ...a,
-    patientName: `${a.patient.firstName} ${a.patient.lastName}`,
-    doctorName: `Dr. ${a.doctor.firstName} ${a.doctor.lastName}`,
-  }));
+  return mapped;
 }
 
 export async function getAppointmentById(
   ctx: AuthContext,
   appointmentId: string
 ) {
-  const apt = await prisma.appointment.findFirst({
-    where: { id: appointmentId, organizationId: ctx.organizationId },
-    include: {
-      branch: { select: { id: true, code: true, name: true, city: true } },
-      patient: {
-        select: {
-          id: true,
-          patientCode: true,
-          firstName: true,
-          lastName: true,
-          phone: true,
-          email: true,
-        },
-      },
-      doctor: {
-        select: {
-          id: true,
-          doctorCode: true,
-          firstName: true,
-          lastName: true,
-          specialization: true,
-        },
-      },
-      statusHistory: {
-        orderBy: { createdAt: "desc" },
-        include: {
-          changedBy: {
-            select: { firstName: true, lastName: true, employeeCode: true },
-          },
-        },
-      },
-    },
-  });
+  const supabase = createSupabaseAdminClient();
+  const { data: apt } = await supabase
+    .from("appointments")
+    .select(
+      `
+      *,
+      branch:branches ( id, code, name, city ),
+      patient:patients ( id, patient_code, first_name, last_name, phone, email ),
+      doctor:doctors ( id, doctor_code, first_name, last_name, specialization ),
+      appointment_status_history (
+        id,
+        from_status,
+        to_status,
+        reason,
+        created_at,
+        changed_by:users ( first_name, last_name, employee_code )
+      )
+    `
+    )
+    .eq("id", appointmentId)
+    .eq("organization_id", ctx.organizationId)
+    .maybeSingle();
 
   if (!apt) {
     throw new NotFoundError("Appointment not found.");
   }
 
-  await assertBranchAccess(ctx, apt.branchId);
-  return {
-    ...apt,
-    patientName: `${apt.patient.firstName} ${apt.patient.lastName}`,
-    doctorName: `Dr. ${apt.doctor.firstName} ${apt.doctor.lastName}`,
-  };
+  await assertBranchAccess(ctx, apt.branch_id);
+  return mapAppointmentRow(apt);
 }
 
 export async function createAppointment(
@@ -454,18 +568,17 @@ export async function createAppointment(
     throw new ValidationError("Invalid appointment start time.");
   }
 
-  const appointmentType = await prisma.appointmentType.findUnique({
-    where: {
-      organizationId_code: {
-        organizationId: ctx.organizationId,
-        code: input.type,
-      },
-    },
-  });
+  const supabase = createSupabaseAdminClient();
+  const { data: appointmentType } = await supabase
+    .from("appointment_types")
+    .select("id, default_duration_minutes")
+    .eq("organization_id", ctx.organizationId)
+    .eq("code", input.type)
+    .maybeSingle();
 
   const durationMinutes =
     input.durationMinutes ??
-    appointmentType?.defaultDurationMinutes ??
+    appointmentType?.default_duration_minutes ??
     DEFAULT_TYPE_DURATIONS[input.type] ??
     30;
 
@@ -473,140 +586,141 @@ export async function createAppointment(
     scheduledStart.getTime() + durationMinutes * 60_000
   );
 
-  return prisma.$transaction(async (tx) => {
-    const patient = await tx.patient.findFirst({
-      where: { id: input.patientId, organizationId: ctx.organizationId },
-    });
-    if (!patient) {
-      throw new NotFoundError("Selected patient does not exist.");
-    }
-    if (patient.status !== "ACTIVE") {
-      throw new ValidationError(
-        "Cannot book an appointment for an inactive patient. Reactivate the patient first."
-      );
-    }
+  const { data: patient } = await supabase
+    .from("patients")
+    .select("id, first_name, last_name, status, registered_branch_id")
+    .eq("id", input.patientId)
+    .eq("organization_id", ctx.organizationId)
+    .maybeSingle();
 
-    const doctorBranch = await validateDoctorScheduleAndConflicts(tx, {
-      organizationId: ctx.organizationId,
+  if (!patient) {
+    throw new NotFoundError("Selected patient does not exist.");
+  }
+  if (patient.status !== "ACTIVE") {
+    throw new ValidationError(
+      "Cannot book an appointment for an inactive patient. Reactivate the patient first."
+    );
+  }
+
+  const { doc, branch } = await validateDoctorScheduleAndConflicts({
+    organizationId: ctx.organizationId,
+    doctorId: input.doctorId,
+    branchId: input.branchId,
+    patientId: input.patientId,
+    scheduledStart,
+    scheduledEnd,
+    isWalkIn: input.isWalkIn,
+  });
+
+  const aptId = crypto.randomUUID();
+  const { data: appointmentCode, error: rpcError } = await supabase.rpc(
+    "book_appointment_atomic",
+    {
+      p_id: aptId,
+      p_organization_id: ctx.organizationId,
+      p_branch_id: input.branchId,
+      p_patient_id: input.patientId,
+      p_doctor_id: input.doctorId,
+      p_appointment_type_id: appointmentType?.id ?? null,
+      p_type: input.type,
+      p_is_walk_in: input.isWalkIn,
+      p_scheduled_start: scheduledStart.toISOString(),
+      p_scheduled_end: scheduledEnd.toISOString(),
+      p_duration_minutes: durationMinutes,
+      p_reason: input.reason || null,
+      p_notes: input.notes || null,
+      p_created_by_id: ctx.userId,
+    }
+  );
+
+  if (rpcError || !appointmentCode) {
+    if (rpcError?.message?.includes("CONFLICT:")) {
+      throw new ConflictError(rpcError.message.replace(/^CONFLICT:\s*/, ""));
+    }
+    throw new Error(`Failed to book appointment: ${rpcError?.message}`);
+  }
+
+  const nowIso = new Date().toISOString();
+  if (input.isWalkIn) {
+    await supabase
+      .from("appointments")
+      .update({
+        status: "CHECKED_IN",
+        checked_in_at: nowIso,
+        updated_at: nowIso,
+      })
+      .eq("id", aptId);
+
+    await supabase.from("appointment_status_history").insert({
+      id: crypto.randomUUID(),
+      appointment_id: aptId,
+      from_status: "SCHEDULED",
+      to_status: "CHECKED_IN",
+      reason: "Walk-in appointment registered",
+      changed_by_id: ctx.userId,
+    });
+  }
+
+  await supabase.from("patient_branch_access").upsert(
+    {
+      id: crypto.randomUUID(),
+      patient_id: input.patientId,
+      branch_id: input.branchId,
+      is_home_branch: patient.registered_branch_id === input.branchId,
+      last_visit_at: nowIso,
+    },
+    { onConflict: "patient_id,branch_id" }
+  );
+
+  await recordAuditLog({
+    organizationId: ctx.organizationId,
+    branchId: input.branchId,
+    actorUserId: ctx.userId,
+    action: input.isWalkIn
+      ? "WALKIN_APPOINTMENT_CREATED"
+      : "APPOINTMENT_CREATED",
+    entityType: "Appointment",
+    entityId: aptId,
+    summary: `Booked ${appointmentCode} for ${patient.first_name} ${patient.last_name} with Dr. ${doc.first_name} ${doc.last_name} at ${branch.name}`,
+    newValues: {
+      appointmentCode,
+      patientId: patient.id,
       doctorId: input.doctorId,
       branchId: input.branchId,
-      patientId: input.patientId,
-      scheduledStart,
-      scheduledEnd,
+      scheduledStart: scheduledStart.toISOString(),
+      scheduledEnd: scheduledEnd.toISOString(),
+      type: input.type,
       isWalkIn: input.isWalkIn,
-    });
-
-    const appointmentCode = await nextSequenceCode(
-      ctx.organizationId,
-      "APPOINTMENT",
-      "APT",
-      6,
-      tx
-    );
-
-    const initialStatus: AppointmentStatus = input.isWalkIn
-      ? "CHECKED_IN"
-      : "SCHEDULED";
-
-    const created = await tx.appointment.create({
-      data: {
-        organizationId: ctx.organizationId,
-        appointmentCode,
-        branchId: input.branchId,
-        patientId: input.patientId,
-        doctorId: input.doctorId,
-        appointmentTypeId: appointmentType?.id ?? null,
-        type: input.type,
-        status: initialStatus,
-        isWalkIn: input.isWalkIn,
-        scheduledStart,
-        scheduledEnd,
-        durationMinutes,
-        reason: input.reason || null,
-        notes: input.notes || null,
-        checkedInAt: input.isWalkIn ? new Date() : null,
-        createdById: ctx.userId,
-      },
-      include: {
-        branch: { select: { id: true, code: true, name: true } },
-        patient: {
-          select: {
-            id: true,
-            patientCode: true,
-            firstName: true,
-            lastName: true,
-            phone: true,
-          },
-        },
-        doctor: {
-          select: {
-            id: true,
-            doctorCode: true,
-            firstName: true,
-            lastName: true,
-            specialization: true,
-          },
-        },
-      },
-    });
-
-    await tx.appointmentStatusHistory.create({
-      data: {
-        appointmentId: created.id,
-        fromStatus: null,
-        toStatus: initialStatus,
-        reason: input.isWalkIn
-          ? "Walk-in appointment registered"
-          : "Appointment scheduled",
-        changedById: ctx.userId,
-      },
-    });
-
-    // Automatically link centralized patient to this branch without duplicating profile
-    await tx.patientBranchAccess.upsert({
-      where: {
-        patientId_branchId: {
-          patientId: input.patientId,
-          branchId: input.branchId,
-        },
-      },
-      update: { lastVisitAt: new Date() },
-      create: {
-        patientId: input.patientId,
-        branchId: input.branchId,
-        isHomeBranch: patient.registeredBranchId === input.branchId,
-      },
-    });
-
-    await recordAuditLog(
-      {
-        organizationId: ctx.organizationId,
-        branchId: input.branchId,
-        actorUserId: ctx.userId,
-        action: input.isWalkIn
-          ? "WALKIN_APPOINTMENT_CREATED"
-          : "APPOINTMENT_CREATED",
-        entityType: "Appointment",
-        entityId: created.id,
-        summary: `Booked ${appointmentCode} for ${patient.firstName} ${patient.lastName} with Dr. ${doctorBranch.doctor.firstName} ${doctorBranch.doctor.lastName} at ${doctorBranch.branch.name}`,
-        newValues: {
-          appointmentCode,
-          patientId: patient.id,
-          doctorId: input.doctorId,
-          branchId: input.branchId,
-          scheduledStart: scheduledStart.toISOString(),
-          scheduledEnd: scheduledEnd.toISOString(),
-          type: input.type,
-          isWalkIn: input.isWalkIn,
-        },
-        ipAddress: meta.ipAddress,
-        userAgent: meta.userAgent,
-      },
-      tx
-    );
-
-    return created;
+    },
+    ipAddress: meta.ipAddress,
+    userAgent: meta.userAgent,
   });
+
+  // Best-effort booking confirmation notifications (WhatsApp + Email if patient has email)
+  void dispatchNotification(
+    ctx,
+    {
+      patientId: patient.id,
+      branchId: input.branchId,
+      appointmentId: aptId,
+      channel: "WHATSAPP",
+      templateCode: "APPOINTMENT_CONFIRMATION",
+    },
+    meta
+  ).catch(() => {});
+  void dispatchNotification(
+    ctx,
+    {
+      patientId: patient.id,
+      branchId: input.branchId,
+      appointmentId: aptId,
+      channel: "EMAIL",
+      templateCode: "APPOINTMENT_CONFIRMATION",
+    },
+    meta
+  ).catch(() => {});
+
+  return getAppointmentById(ctx, aptId);
 }
 
 export async function rescheduleAppointment(
@@ -615,15 +729,19 @@ export async function rescheduleAppointment(
   input: RescheduleAppointmentInput,
   meta: RequestMeta
 ) {
-  const existing = await prisma.appointment.findFirst({
-    where: { id: appointmentId, organizationId: ctx.organizationId },
-    include: { patient: true, doctor: true },
-  });
+  const supabase = createSupabaseAdminClient();
+  const { data: existing } = await supabase
+    .from("appointments")
+    .select("*, patient:patients ( first_name, last_name )")
+    .eq("id", appointmentId)
+    .eq("organization_id", ctx.organizationId)
+    .maybeSingle();
+
   if (!existing) {
     throw new NotFoundError("Appointment not found.");
   }
 
-  await assertBranchAccess(ctx, existing.branchId);
+  await assertBranchAccess(ctx, existing.branch_id);
 
   if (isTerminalAppointmentStatus(existing.status)) {
     throw new ValidationError(
@@ -632,73 +750,79 @@ export async function rescheduleAppointment(
   }
 
   const newStart = new Date(input.scheduledStart);
-  const newDuration = input.durationMinutes ?? existing.durationMinutes;
+  const newDuration = input.durationMinutes ?? existing.duration_minutes;
   const newEnd = new Date(newStart.getTime() + newDuration * 60_000);
-  const targetDoctorId = input.doctorId ?? existing.doctorId;
+  const targetDoctorId = input.doctorId ?? existing.doctor_id;
 
-  return prisma.$transaction(async (tx) => {
-    await validateDoctorScheduleAndConflicts(tx, {
-      organizationId: ctx.organizationId,
-      doctorId: targetDoctorId,
-      branchId: existing.branchId,
-      patientId: existing.patientId,
-      scheduledStart: newStart,
-      scheduledEnd: newEnd,
-      isWalkIn: false,
-      excludeAppointmentId: existing.id,
-    });
-
-    const updated = await tx.appointment.update({
-      where: { id: appointmentId },
-      data: {
-        doctorId: targetDoctorId,
-        scheduledStart: newStart,
-        scheduledEnd: newEnd,
-        durationMinutes: newDuration,
-        status: existing.status === "CONFIRMED" ? "SCHEDULED" : existing.status,
-      },
-    });
-
-    await tx.appointmentStatusHistory.create({
-      data: {
-        appointmentId,
-        fromStatus: existing.status,
-        toStatus: updated.status,
-        reason: input.reason
-          ? `Rescheduled: ${input.reason}`
-          : "Appointment rescheduled to new time slot",
-        changedById: ctx.userId,
-      },
-    });
-
-    await recordAuditLog(
-      {
-        organizationId: ctx.organizationId,
-        branchId: existing.branchId,
-        actorUserId: ctx.userId,
-        action: "APPOINTMENT_RESCHEDULED",
-        entityType: "Appointment",
-        entityId: appointmentId,
-        summary: `Rescheduled ${existing.appointmentCode} for ${existing.patient.firstName} ${existing.patient.lastName}`,
-        previousValues: {
-          scheduledStart: existing.scheduledStart.toISOString(),
-          scheduledEnd: existing.scheduledEnd.toISOString(),
-          doctorId: existing.doctorId,
-        },
-        newValues: {
-          scheduledStart: newStart.toISOString(),
-          scheduledEnd: newEnd.toISOString(),
-          doctorId: targetDoctorId,
-          reason: input.reason || null,
-        },
-        ipAddress: meta.ipAddress,
-        userAgent: meta.userAgent,
-      },
-      tx
-    );
-
-    return updated;
+  await validateDoctorScheduleAndConflicts({
+    organizationId: ctx.organizationId,
+    doctorId: targetDoctorId,
+    branchId: existing.branch_id,
+    patientId: existing.patient_id,
+    scheduledStart: newStart,
+    scheduledEnd: newEnd,
+    isWalkIn: false,
+    excludeAppointmentId: existing.id,
   });
+
+  const nextStatus: AppointmentStatus =
+    existing.status === "CONFIRMED" ? "SCHEDULED" : existing.status;
+
+  const { data: updated, error } = await supabase
+    .from("appointments")
+    .update({
+      doctor_id: targetDoctorId,
+      scheduled_start: newStart.toISOString(),
+      scheduled_end: newEnd.toISOString(),
+      duration_minutes: newDuration,
+      status: nextStatus,
+      updated_at: new Date().toISOString(),
+    })
+    .eq("id", appointmentId)
+    .select()
+    .single();
+
+  if (error || !updated) {
+    throw new Error(`Failed to reschedule appointment: ${error?.message}`);
+  }
+
+  await supabase.from("appointment_status_history").insert({
+    id: crypto.randomUUID(),
+    appointment_id: appointmentId,
+    from_status: existing.status,
+    to_status: nextStatus,
+    reason: input.reason
+      ? `Rescheduled: ${input.reason}`
+      : "Appointment rescheduled to new time slot",
+    changed_by_id: ctx.userId,
+  });
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const pat = existing.patient as any;
+  await recordAuditLog({
+    organizationId: ctx.organizationId,
+    branchId: existing.branch_id,
+    actorUserId: ctx.userId,
+    action: "APPOINTMENT_RESCHEDULED",
+    entityType: "Appointment",
+    entityId: appointmentId,
+    summary: `Rescheduled ${existing.appointment_code} for ${pat?.first_name ?? ""} ${pat?.last_name ?? ""}`.trim(),
+    previousValues: {
+      scheduledStart: existing.scheduled_start,
+      scheduledEnd: existing.scheduled_end,
+      doctorId: existing.doctor_id,
+    },
+    newValues: {
+      scheduledStart: newStart.toISOString(),
+      scheduledEnd: newEnd.toISOString(),
+      doctorId: targetDoctorId,
+      reason: input.reason || null,
+    },
+    ipAddress: meta.ipAddress,
+    userAgent: meta.userAgent,
+  });
+
+  return getAppointmentById(ctx, appointmentId);
 }
 
 export async function transitionAppointmentStatus(
@@ -707,78 +831,112 @@ export async function transitionAppointmentStatus(
   input: UpdateAppointmentStatusInput,
   meta: RequestMeta
 ) {
-  const existing = await prisma.appointment.findFirst({
-    where: { id: appointmentId, organizationId: ctx.organizationId },
-    include: { patient: true },
-  });
+  const supabase = createSupabaseAdminClient();
+  const { data: existing } = await supabase
+    .from("appointments")
+    .select("*, patient:patients ( first_name, last_name )")
+    .eq("id", appointmentId)
+    .eq("organization_id", ctx.organizationId)
+    .maybeSingle();
+
   if (!existing) {
     throw new NotFoundError("Appointment not found.");
   }
 
-  await assertBranchAccess(ctx, existing.branchId);
+  await assertBranchAccess(ctx, existing.branch_id);
+
   validateStatusTransition(
     existing.status,
     input.status,
     input.cancellationReason
   );
 
-  return prisma.$transaction(async (tx) => {
-    const now = new Date();
-    const updated = await tx.appointment.update({
-      where: { id: appointmentId },
-      data: {
-        status: input.status,
-        ...(input.status === "CHECKED_IN" ? { checkedInAt: now } : {}),
-        ...(input.status === "COMPLETED" ? { completedAt: now } : {}),
-        ...(input.status === "CANCELLED"
-          ? {
-              cancelledAt: now,
-              cancelledById: ctx.userId,
-              cancellationReason: input.cancellationReason?.trim() || null,
-            }
-          : {}),
-      },
-    });
+  const nowIso = new Date().toISOString();
+  const updatePayload: Record<string, unknown> = {
+    status: input.status,
+    updated_at: nowIso,
+  };
+  if (input.status === "CHECKED_IN") updatePayload.checked_in_at = nowIso;
+  if (input.status === "COMPLETED") updatePayload.completed_at = nowIso;
+  if (input.status === "CANCELLED") {
+    updatePayload.cancelled_at = nowIso;
+    updatePayload.cancelled_by_id = ctx.userId;
+    updatePayload.cancellation_reason =
+      input.cancellationReason?.trim() || null;
+  }
 
-    await tx.appointmentStatusHistory.create({
-      data: {
-        appointmentId,
-        fromStatus: existing.status,
-        toStatus: input.status,
-        reason:
-          input.status === "CANCELLED"
-            ? input.cancellationReason
-            : input.reason || null,
-        changedById: ctx.userId,
-      },
-    });
+  const { data: updated, error } = await supabase
+    .from("appointments")
+    .update(updatePayload)
+    .eq("id", appointmentId)
+    .select()
+    .single();
 
-    await recordAuditLog(
-      {
-        organizationId: ctx.organizationId,
-        branchId: existing.branchId,
-        actorUserId: ctx.userId,
-        action:
-          input.status === "CANCELLED"
-            ? "APPOINTMENT_CANCELLED"
-            : "APPOINTMENT_STATUS_CHANGED",
-        entityType: "Appointment",
-        entityId: appointmentId,
-        summary: `Changed ${existing.appointmentCode} (${existing.patient.firstName} ${existing.patient.lastName}) from ${existing.status} to ${input.status}`,
-        previousValues: { status: existing.status },
-        newValues: {
-          status: input.status,
-          cancellationReason:
-            input.status === "CANCELLED" ? input.cancellationReason : undefined,
-        },
-        ipAddress: meta.ipAddress,
-        userAgent: meta.userAgent,
-      },
-      tx
-    );
+  if (error || !updated) {
+    throw new Error(`Failed to update appointment status: ${error?.message}`);
+  }
 
-    return updated;
+  await supabase.from("appointment_status_history").insert({
+    id: crypto.randomUUID(),
+    appointment_id: appointmentId,
+    from_status: existing.status,
+    to_status: input.status,
+    reason:
+      input.status === "CANCELLED"
+        ? input.cancellationReason
+        : input.reason || null,
+    changed_by_id: ctx.userId,
   });
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const pat = existing.patient as any;
+  await recordAuditLog({
+    organizationId: ctx.organizationId,
+    branchId: existing.branch_id,
+    actorUserId: ctx.userId,
+    action:
+      input.status === "CANCELLED"
+        ? "APPOINTMENT_CANCELLED"
+        : "APPOINTMENT_STATUS_CHANGED",
+    entityType: "Appointment",
+    entityId: appointmentId,
+    summary: `Changed ${existing.appointment_code} (${pat?.first_name ?? ""} ${pat?.last_name ?? ""}) from ${existing.status} to ${input.status}`,
+    previousValues: { status: existing.status },
+    newValues: {
+      status: input.status,
+      cancellationReason:
+        input.status === "CANCELLED" ? input.cancellationReason : undefined,
+    },
+    ipAddress: meta.ipAddress,
+    userAgent: meta.userAgent,
+  });
+
+  if (input.status === "COMPLETED") {
+    void dispatchNotification(
+      ctx,
+      {
+        patientId: existing.patient_id,
+        branchId: existing.branch_id,
+        appointmentId,
+        channel: "WHATSAPP",
+        templateCode: "FOLLOW_UP",
+      },
+      meta
+    ).catch(() => {});
+    void dispatchNotification(
+      ctx,
+      {
+        patientId: existing.patient_id,
+        branchId: existing.branch_id,
+        appointmentId,
+        channel: "EMAIL",
+        templateCode: "FOLLOW_UP",
+      },
+      meta
+    ).catch(() => {});
+  }
+
+  return getAppointmentById(ctx, appointmentId);
 }
 
 export async function updateAppointmentNotes(
@@ -787,39 +945,48 @@ export async function updateAppointmentNotes(
   input: UpdateAppointmentNotesInput,
   meta: RequestMeta
 ) {
-  const existing = await prisma.appointment.findFirst({
-    where: { id: appointmentId, organizationId: ctx.organizationId },
-  });
+  const supabase = createSupabaseAdminClient();
+  const { data: existing } = await supabase
+    .from("appointments")
+    .select("id, branch_id, appointment_code")
+    .eq("id", appointmentId)
+    .eq("organization_id", ctx.organizationId)
+    .maybeSingle();
+
   if (!existing) {
     throw new NotFoundError("Appointment not found.");
   }
-  await assertBranchAccess(ctx, existing.branchId);
+  await assertBranchAccess(ctx, existing.branch_id);
 
-  return prisma.$transaction(async (tx) => {
-    const updated = await tx.appointment.update({
-      where: { id: appointmentId },
-      data: {
-        ...(input.reason !== undefined ? { reason: input.reason || null } : {}),
-        ...(input.notes !== undefined ? { notes: input.notes || null } : {}),
-        ...(input.type !== undefined ? { type: input.type } : {}),
-      },
-    });
+  const updatePayload: Record<string, unknown> = {
+    updated_at: new Date().toISOString(),
+  };
+  if (input.reason !== undefined) updatePayload.reason = input.reason || null;
+  if (input.notes !== undefined) updatePayload.notes = input.notes || null;
+  if (input.type !== undefined) updatePayload.type = input.type;
 
-    await recordAuditLog(
-      {
-        organizationId: ctx.organizationId,
-        branchId: existing.branchId,
-        actorUserId: ctx.userId,
-        action: "APPOINTMENT_UPDATED",
-        entityType: "Appointment",
-        entityId: appointmentId,
-        summary: `Updated notes/details on appointment ${existing.appointmentCode}`,
-        ipAddress: meta.ipAddress,
-        userAgent: meta.userAgent,
-      },
-      tx
-    );
+  const { data: updated, error } = await supabase
+    .from("appointments")
+    .update(updatePayload)
+    .eq("id", appointmentId)
+    .select()
+    .single();
 
-    return updated;
+  if (error || !updated) {
+    throw new Error(`Failed to update appointment notes: ${error?.message}`);
+  }
+
+  await recordAuditLog({
+    organizationId: ctx.organizationId,
+    branchId: existing.branch_id,
+    actorUserId: ctx.userId,
+    action: "APPOINTMENT_UPDATED",
+    entityType: "Appointment",
+    entityId: appointmentId,
+    summary: `Updated notes/details on appointment ${existing.appointment_code}`,
+    ipAddress: meta.ipAddress,
+    userAgent: meta.userAgent,
   });
+
+  return getAppointmentById(ctx, appointmentId);
 }

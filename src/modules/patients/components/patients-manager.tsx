@@ -130,6 +130,7 @@ export function PatientsManager({
   const [statusFilter, setStatusFilter] = React.useState("ALL");
   const [genderFilter, setGenderFilter] = React.useState("ALL");
   const [branchFilter, setBranchFilter] = React.useState("ALL");
+  const [showFilters, setShowFilters] = React.useState(false);
   const [registeredFrom, setRegisteredFrom] = React.useState("");
   const [registeredTo, setRegisteredTo] = React.useState("");
   const [page, setPage] = React.useState(initialData.page);
@@ -486,114 +487,122 @@ export function PatientsManager({
         }
       />
 
-      {/* Search & Filters */}
-      <Card>
-        <CardContent className="p-4">
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              fetchPatients(1);
-            }}
-            className="space-y-3"
-          >
-            <div className="flex flex-col gap-3 lg:flex-row lg:items-center">
-              <div className="relative flex-1">
-                <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-muted-foreground" />
-                <Input
-                  placeholder="Search by patient name, PAT-ID, phone number, or email..."
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
-                  className="pl-9"
-                />
-              </div>
-              <div className="flex flex-wrap gap-2">
-                <Select value={branchFilter} onValueChange={setBranchFilter}>
-                  <SelectTrigger className="w-[175px]">
-                    <SelectValue placeholder="Branch" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="ALL">All Branches (Central)</SelectItem>
-                    {branchOptions.map((b) => (
-                      <SelectItem key={b.id} value={b.id}>
-                        {b.code} · {b.name}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-                <Select value={statusFilter} onValueChange={setStatusFilter}>
-                  <SelectTrigger className="w-[130px]">
-                    <SelectValue placeholder="Status" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="ALL">All Statuses</SelectItem>
-                    <SelectItem value="ACTIVE">Active</SelectItem>
-                    <SelectItem value="INACTIVE">Inactive</SelectItem>
-                  </SelectContent>
-                </Select>
-                <Select value={genderFilter} onValueChange={setGenderFilter}>
-                  <SelectTrigger className="w-[135px]">
-                    <SelectValue placeholder="Gender" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="ALL">All Genders</SelectItem>
-                    <SelectItem value="MALE">Male</SelectItem>
-                    <SelectItem value="FEMALE">Female</SelectItem>
-                    <SelectItem value="OTHER">Other</SelectItem>
-                  </SelectContent>
-                </Select>
-                <Button type="submit" disabled={loading}>
-                  {loading && <Loader2 className="h-4 w-4 animate-spin" />}
-                  Search
-                </Button>
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
-              <div className="flex items-center gap-1.5">
-                <span>Registered from:</span>
-                <Input
-                  type="date"
-                  value={registeredFrom}
-                  onChange={(e) => setRegisteredFrom(e.target.value)}
-                  className="h-8 w-[145px] text-xs"
-                />
-              </div>
-              <div className="flex items-center gap-1.5">
-                <span>to:</span>
-                <Input
-                  type="date"
-                  value={registeredTo}
-                  onChange={(e) => setRegisteredTo(e.target.value)}
-                  className="h-8 w-[145px] text-xs"
-                />
-              </div>
-              {(search ||
-                statusFilter !== "ALL" ||
+      {/* Minimal Search + Progressive Filters */}
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          fetchPatients(1);
+        }}
+        className="space-y-3"
+      >
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+          <div className="relative flex-1">
+            <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-muted-foreground" />
+            <Input
+              placeholder="Search patient name, ID, or phone..."
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              className="pl-9 bg-white"
+            />
+          </div>
+          <div className="flex items-center gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => setShowFilters((v) => !v)}
+            >
+              Filters
+              {(statusFilter !== "ALL" ||
                 genderFilter !== "ALL" ||
                 branchFilter !== "ALL" ||
                 registeredFrom ||
                 registeredTo) && (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => {
-                    setSearch("");
-                    setStatusFilter("ALL");
-                    setGenderFilter("ALL");
-                    setBranchFilter("ALL");
-                    setRegisteredFrom("");
-                    setRegisteredTo("");
-                    setTimeout(() => fetchPatients(1), 0);
-                  }}
-                >
-                  Clear filters
-                </Button>
+                <span className="ml-1.5 h-1.5 w-1.5 rounded-full bg-[#9B7C44]" />
               )}
-            </div>
-          </form>
-        </CardContent>
-      </Card>
+            </Button>
+            <Button type="submit" disabled={loading}>
+              {loading && <Loader2 className="h-4 w-4 animate-spin" />}
+              Search
+            </Button>
+          </div>
+        </div>
+
+        {showFilters && (
+          <div className="flex flex-wrap items-center gap-2 rounded-md border border-border bg-white p-3">
+            <Select value={branchFilter} onValueChange={setBranchFilter}>
+              <SelectTrigger className="w-[165px]">
+                <SelectValue placeholder="Branch" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="ALL">All Branches</SelectItem>
+                {branchOptions.map((b) => (
+                  <SelectItem key={b.id} value={b.id}>
+                    {b.code} · {b.name}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <Select value={statusFilter} onValueChange={setStatusFilter}>
+              <SelectTrigger className="w-[125px]">
+                <SelectValue placeholder="Status" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="ALL">All Statuses</SelectItem>
+                <SelectItem value="ACTIVE">Active</SelectItem>
+                <SelectItem value="INACTIVE">Inactive</SelectItem>
+              </SelectContent>
+            </Select>
+            <Select value={genderFilter} onValueChange={setGenderFilter}>
+              <SelectTrigger className="w-[125px]">
+                <SelectValue placeholder="Gender" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="ALL">All Genders</SelectItem>
+                <SelectItem value="MALE">Male</SelectItem>
+                <SelectItem value="FEMALE">Female</SelectItem>
+                <SelectItem value="OTHER">Other</SelectItem>
+              </SelectContent>
+            </Select>
+            <Input
+              type="date"
+              value={registeredFrom}
+              onChange={(e) => setRegisteredFrom(e.target.value)}
+              className="h-9 w-[140px] text-xs"
+              aria-label="Registered from"
+            />
+            <Input
+              type="date"
+              value={registeredTo}
+              onChange={(e) => setRegisteredTo(e.target.value)}
+              className="h-9 w-[140px] text-xs"
+              aria-label="Registered to"
+            />
+            {(search ||
+              statusFilter !== "ALL" ||
+              genderFilter !== "ALL" ||
+              branchFilter !== "ALL" ||
+              registeredFrom ||
+              registeredTo) && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => {
+                  setSearch("");
+                  setStatusFilter("ALL");
+                  setGenderFilter("ALL");
+                  setBranchFilter("ALL");
+                  setRegisteredFrom("");
+                  setRegisteredTo("");
+                  setTimeout(() => fetchPatients(1), 0);
+                }}
+              >
+                Clear
+              </Button>
+            )}
+          </div>
+        )}
+      </form>
 
       {/* Table */}
       {loadError ? (

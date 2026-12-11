@@ -4,7 +4,7 @@ import { extractRequestMeta } from "@/lib/audit";
 import { handleApiError } from "@/lib/errors";
 import {
   deletePatientDocument,
-  getPatientDocumentStream,
+  getPatientDocumentDownloadUrl,
 } from "@/modules/patients/service";
 
 export async function GET(
@@ -14,14 +14,11 @@ export async function GET(
   try {
     const { id, docId } = await context.params;
     const ctx = await requirePermission("patients:view");
-    const { doc, buffer } = await getPatientDocumentStream(ctx, id, docId);
+    const { signedUrl } = await getPatientDocumentDownloadUrl(ctx, id, docId);
 
-    return new NextResponse(new Uint8Array(buffer), {
-      status: 200,
+    return NextResponse.redirect(signedUrl, {
+      status: 302,
       headers: {
-        "Content-Type": doc.mimeType,
-        "Content-Disposition": `attachment; filename="${doc.fileName}"`,
-        "Content-Length": String(buffer.byteLength),
         "Cache-Control": "private, no-store",
         "X-Content-Type-Options": "nosniff",
       },

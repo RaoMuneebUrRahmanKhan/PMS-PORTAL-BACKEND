@@ -1,6 +1,6 @@
 # DaVinci Dental PMS — Phase 1 Foundation
 
-Production-oriented modular monolith for **DaVinci Dental Clinics**, built with Next.js App Router, TypeScript, Tailwind CSS, shadcn/ui, PostgreSQL, Prisma, and Auth.js.
+Production-oriented modular monolith for **DaVinci Dental Clinics**, built with Next.js App Router, TypeScript, Tailwind CSS, shadcn/ui, Supabase (PostgreSQL, Storage & RLS), and Auth.js.
 
 ## Implemented in Phase 1
 - **Authentication & Database-Backed Sessions**: Auth.js credentials login with bcrypt password hashing, `UserSession` persistence, instant session revocation, login history tracking, and forgot-password audit workflow.
@@ -32,12 +32,8 @@ All seeded accounts share the development password: `DaVinci@2026!`
 
 ## Commands
 ```bash
-# Start PostgreSQL (via Docker, or local ~/.local/pgsql)
-docker compose up -d
-
-# Run migrations & seed
-npm run db:migrate
-npm run db:seed
+# Apply Supabase migrations (via Supabase CLI or SQL Editor)
+# supabase db push  (or run supabase/migrations/0001..0003 in order)
 
 # Start development server
 npm run dev

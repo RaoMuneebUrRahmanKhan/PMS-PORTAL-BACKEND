@@ -1,4 +1,4 @@
-import type { PermissionAction, RoleScope } from "@prisma/client";
+import type { PermissionAction, RoleScope } from "@/types/enums";
 
 export interface PermissionDefinition {
   module: string;
@@ -128,6 +128,13 @@ export const SYSTEM_MODULES: ModuleMetadata[] = [
     phase: 7,
     description: "Branch-wise and consolidated clinical and financial analytics",
   },
+  {
+    key: "notifications",
+    label: "Notifications & Reminders",
+    group: "operations",
+    phase: 4,
+    description: "Appointment confirmations, reminders, follow-ups, and templates",
+  },
 ];
 
 const MODULE_ACTIONS: Record<string, PermissionAction[]> = {
@@ -147,6 +154,7 @@ const MODULE_ACTIONS: Record<string, PermissionAction[]> = {
   inventory: ["VIEW", "CREATE", "EDIT", "DELETE", "MANAGE"],
   billing: ["VIEW", "CREATE", "EDIT", "DELETE", "EXPORT", "MANAGE"],
   reports: ["VIEW", "EXPORT"],
+  notifications: ["VIEW", "CREATE", "MANAGE"],
 };
 
 const ACTION_LABELS: Record<PermissionAction, string> = {
@@ -228,6 +236,9 @@ export const SYSTEM_ROLES: SystemRoleDefinition[] = [
       "billing:export",
       "reports:view",
       "reports:export",
+      "notifications:view",
+      "notifications:create",
+      "notifications:manage",
     ],
   },
   {
@@ -251,6 +262,8 @@ export const SYSTEM_ROLES: SystemRoleDefinition[] = [
       "doctors:view",
       "billing:view",
       "billing:create",
+      "notifications:view",
+      "notifications:create",
     ],
   },
   {

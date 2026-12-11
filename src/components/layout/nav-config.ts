@@ -18,7 +18,8 @@ export interface NavItemConfig {
     | "Pill"
     | "Boxes"
     | "Receipt"
-    | "BarChart3";
+    | "BarChart3"
+    | "Bell";
   permission: string;
   phase: number;
 }
@@ -170,6 +171,13 @@ export const NAV_GROUPS: NavGroupConfig[] = [
         icon: "BarChart3",
         permission: "reports:view",
         phase: 7,
+      },
+      {
+        label: "Notifications",
+        href: "/notifications",
+        icon: "Bell",
+        permission: "notifications:view",
+        phase: 4,
       },
     ],
   },

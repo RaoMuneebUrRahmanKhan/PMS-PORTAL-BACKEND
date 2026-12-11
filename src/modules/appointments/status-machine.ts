@@ -1,4 +1,4 @@
-import type { AppointmentStatus, AppointmentTypeCode } from "@prisma/client";
+import type { AppointmentStatus, AppointmentTypeCode } from "@/types/enums";
 import { ValidationError } from "@/lib/errors";
 
 export const ALLOWED_STATUS_TRANSITIONS: Record<

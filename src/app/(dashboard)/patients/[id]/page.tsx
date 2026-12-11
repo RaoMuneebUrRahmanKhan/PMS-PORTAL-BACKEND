@@ -1,5 +1,6 @@
 import { requireAuth, hasPermission } from "@/lib/permissions";
 import { getPatientById } from "@/modules/patients/service";
+import { getPatientVisitHistory } from "@/modules/dental-emr/service";
 import { AccessDenied } from "@/components/shared/access-denied";
 import { PatientProfile } from "@/modules/patients/components/patient-profile";
 
@@ -20,13 +21,19 @@ export default async function PatientDetailPage({
     return <AccessDenied requiredPermission="patients:view" />;
   }
 
-  const patient = await getPatientById(ctx, id);
+  const [patient, clinicalTimeline] = await Promise.all([
+    getPatientById(ctx, id),
+    hasPermission(ctx, "dental_emr:view")
+      ? getPatientVisitHistory(ctx, id)
+      : Promise.resolve([]),
+  ]);
   const defaultBranchId =
     ctx.activeBranchId ?? ctx.authorizedBranches[0]?.id ?? "";
 
   return (
     <PatientProfile
       patient={patient}
+      clinicalTimeline={clinicalTimeline}
       branchOptions={ctx.authorizedBranches.map((b) => ({
         id: b.id,
         code: b.code,

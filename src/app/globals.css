@@ -4,26 +4,38 @@
 
 @layer base {
   :root {
-    --background: 210 33% 98%;
-    --foreground: 222 47% 11%;
+    --dv-bg: #faf8f4;
+    --dv-ink: #111110;
+    --dv-mute: #57534a;
+    --dv-accent: #c9a96e;
+    --dv-accent-light: #dfc38c;
+    --dv-accent-dark: #9b7c44;
+    --dv-dark: #141413;
+    --dv-dark-deep: #090908;
+    --dv-on-dark: #faf8f4;
+    --dv-line: rgba(17, 17, 16, 0.14);
+    --dv-line-dark: rgba(201, 169, 110, 0.24);
+
+    --background: 40 33% 97%;
+    --foreground: 60 5% 6%;
     --card: 0 0% 100%;
-    --card-foreground: 222 47% 11%;
+    --card-foreground: 60 5% 6%;
     --popover: 0 0% 100%;
-    --popover-foreground: 222 47% 11%;
-    --primary: 175 84% 28%;
-    --primary-foreground: 0 0% 100%;
-    --secondary: 210 40% 96%;
-    --secondary-foreground: 222 47% 11%;
-    --muted: 210 36% 95%;
-    --muted-foreground: 215 16% 47%;
-    --accent: 173 56% 94%;
-    --accent-foreground: 175 84% 22%;
-    --destructive: 0 72% 51%;
+    --popover-foreground: 60 5% 6%;
+    --primary: 60 3% 8%;
+    --primary-foreground: 40 33% 97%;
+    --secondary: 38 25% 93%;
+    --secondary-foreground: 60 5% 6%;
+    --muted: 38 22% 93%;
+    --muted-foreground: 42 8% 32%;
+    --accent: 39 46% 91%;
+    --accent-foreground: 39 39% 35%;
+    --destructive: 0 72% 46%;
     --destructive-foreground: 0 0% 100%;
-    --border: 214 32% 90%;
-    --input: 214 32% 88%;
-    --ring: 175 84% 32%;
-    --radius: 0.625rem;
+    --border: 40 16% 86%;
+    --input: 40 16% 84%;
+    --ring: 39 46% 61%;
+    --radius: 0.5rem;
   }
 
   * {
@@ -31,6 +43,29 @@
   }
 
   body {
-    @apply bg-background text-foreground antialiased selection:bg-teal-100 selection:text-teal-900;
+    @apply bg-background text-foreground antialiased selection:bg-[#C9A96E]/25 selection:text-[#111110];
   }
+}
+
+@keyframes dvReveal {
+  from {
+    opacity: 0;
+    transform: translateY(14px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.dv-reveal {
+  animation: dvReveal 0.7s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.dv-reveal-delay-1 {
+  animation: dvReveal 0.7s cubic-bezier(0.22, 1, 0.36, 1) 0.12s both;
+}
+
+.dv-reveal-delay-2 {
+  animation: dvReveal 0.7s cubic-bezier(0.22, 1, 0.36, 1) 0.24s both;
 }

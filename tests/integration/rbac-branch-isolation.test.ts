@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { prisma } from "@/lib/prisma";
+import { createSupabaseAdminClient } from "@/lib/supabase/server";
 import { loadAuthContextBySessionToken } from "@/lib/permissions-core";
 import { ForbiddenError } from "@/lib/errors";
 import { getBranchById, listBranches } from "@/modules/branches/service";
@@ -10,20 +10,32 @@ const createdSessionIds: string[] = [];
 const createdUserIds: string[] = [];
 
 async function createTestSessionForEmail(email: string) {
-  const user = await prisma.user.findUniqueOrThrow({ where: { email } });
+  const supabase = createSupabaseAdminClient();
+  const { data: user } = await supabase
+    .from("users")
+    .select("*")
+    .eq("email", email)
+    .single();
+  if (!user) throw new Error(`User not found: ${email}`);
+
   const tokenId = `test-session-${crypto.randomUUID()}`;
-  const session = await prisma.userSession.create({
-    data: {
-      userId: user.id,
-      tokenId,
-      activeBranchId: user.allBranchesAccess ? null : user.defaultBranchId,
-      expiresAt: new Date(Date.now() + 3600_000),
-    },
-  });
+  const { data: session } = await supabase
+    .from("user_sessions")
+    .insert({
+      id: crypto.randomUUID(),
+      user_id: user.id,
+      token_id: tokenId,
+      active_branch_id: user.all_branches_access ? null : user.default_branch_id,
+      expires_at: new Date(Date.now() + 3600_000).toISOString(),
+    })
+    .select()
+    .single();
+  if (!session) throw new Error("Failed to create test session");
+
   createdSessionIds.push(session.id);
   const ctx = await loadAuthContextBySessionToken(tokenId);
   if (!ctx) throw new Error(`Failed to load AuthContext for ${email}`);
-  return { session, ctx };
+  return { session: { ...session, tokenId: session.token_id }, ctx };
 }
 
 describe("PostgreSQL Integration: Multi-Branch Isolation, RBAC & Session Revocation", () => {
@@ -33,18 +45,18 @@ describe("PostgreSQL Integration: Multi-Branch Isolation, RBAC & Session Revocat
   let superAdminRoleId: string;
 
   beforeAll(async () => {
-    const gulberg = await prisma.branch.findFirstOrThrow({
-      where: { code: "DV-LHR-01" },
-    });
-    const dha = await prisma.branch.findFirstOrThrow({
-      where: { code: "DV-LHR-02" },
-    });
-    const dentistRole = await prisma.role.findFirstOrThrow({
-      where: { code: "DENTIST" },
-    });
-    const superRole = await prisma.role.findFirstOrThrow({
-      where: { code: "SUPER_ADMIN" },
-    });
+    const supabase = createSupabaseAdminClient();
+    const [{ data: gulberg }, { data: dha }, { data: dentistRole }, { data: superRole }] =
+      await Promise.all([
+        supabase.from("branches").select("id").eq("code", "DV-LHR-01").single(),
+        supabase.from("branches").select("id").eq("code", "DV-LHR-02").single(),
+        supabase.from("roles").select("id").eq("code", "DENTIST").single(),
+        supabase.from("roles").select("id").eq("code", "SUPER_ADMIN").single(),
+      ]);
+
+    if (!gulberg || !dha || !dentistRole || !superRole) {
+      throw new Error("Required seed records not found");
+    }
 
     gulbergBranchId = gulberg.id;
     dhaBranchId = dha.id;
@@ -53,20 +65,14 @@ describe("PostgreSQL Integration: Multi-Branch Isolation, RBAC & Session Revocat
   });
 
   afterAll(async () => {
+    const supabase = createSupabaseAdminClient();
     if (createdUserIds.length > 0) {
-      await prisma.auditLog.deleteMany({
-        where: { entityId: { in: createdUserIds } },
-      });
-      await prisma.user.deleteMany({
-        where: { id: { in: createdUserIds } },
-      });
+      await supabase.from("audit_logs").delete().in("entity_id", createdUserIds);
+      await supabase.from("users").delete().in("id", createdUserIds);
     }
     if (createdSessionIds.length > 0) {
-      await prisma.userSession.deleteMany({
-        where: { id: { in: createdSessionIds } },
-      });
+      await supabase.from("user_sessions").delete().in("id", createdSessionIds);
     }
-    await prisma.$disconnect();
   });
 
   it("enforces strict cross-branch isolation for Branch Admin", async () => {
@@ -155,9 +161,13 @@ describe("PostgreSQL Integration: Multi-Branch Isolation, RBAC & Session Revocat
     expect(created.employeeCode).toMatch(/^EMP-\d{4}$/);
 
     // Verify USER_CREATED audit log exists
-    const createAudit = await prisma.auditLog.findFirst({
-      where: { entityId: created.id, action: "USER_CREATED" },
-    });
+    const supabase = createSupabaseAdminClient();
+    const { data: createAudit } = await supabase
+      .from("audit_logs")
+      .select("id")
+      .eq("entity_id", created.id)
+      .eq("action", "USER_CREATED")
+      .maybeSingle();
     expect(createAudit).not.toBeNull();
 
     // Simulate active login session for the newly created user
@@ -182,9 +192,12 @@ describe("PostgreSQL Integration: Multi-Branch Isolation, RBAC & Session Revocat
     expect(activeCtxAfter).toBeNull();
 
     // Verify USER_STATUS_CHANGED audit log exists
-    const statusAudit = await prisma.auditLog.findFirst({
-      where: { entityId: created.id, action: "USER_STATUS_CHANGED" },
-    });
+    const { data: statusAudit } = await supabase
+      .from("audit_logs")
+      .select("id")
+      .eq("entity_id", created.id)
+      .eq("action", "USER_STATUS_CHANGED")
+      .maybeSingle();
     expect(statusAudit).not.toBeNull();
   });
 });

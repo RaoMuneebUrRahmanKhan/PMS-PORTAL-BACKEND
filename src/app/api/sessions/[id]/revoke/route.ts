@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { hasPermission, requireAuth } from "@/lib/permissions";
 import { extractRequestMeta } from "@/lib/audit";
 import { ForbiddenError, handleApiError } from "@/lib/errors";
-import { prisma } from "@/lib/prisma";
+import { createSupabaseAdminClient } from "@/lib/supabase/server";
 import { revokeSessionById } from "@/modules/users/service";
 
 export async function POST(
@@ -13,12 +13,14 @@ export async function POST(
     const { id } = await context.params;
     const ctx = await requireAuth();
 
-    const target = await prisma.userSession.findUnique({
-      where: { id },
-      select: { userId: true },
-    });
+    const supabase = createSupabaseAdminClient();
+    const { data: target } = await supabase
+      .from("user_sessions")
+      .select("user_id")
+      .eq("id", id)
+      .maybeSingle();
 
-    if (target && target.userId !== ctx.userId && !hasPermission(ctx, "users:edit")) {
+    if (target && target.user_id !== ctx.userId && !hasPermission(ctx, "users:edit")) {
       throw new ForbiddenError("You do not have permission to revoke another user's session.");
     }
 

@@ -1,13 +1,13 @@
 import crypto from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { prisma } from "@/lib/prisma";
+import { createSupabaseAdminClient } from "@/lib/supabase/server";
 import { loadAuthContextBySessionToken } from "@/lib/permissions-core";
 import { ConflictError, ForbiddenError, ValidationError } from "@/lib/errors";
 import {
   createPatient,
   deletePatientDocument,
   getPatientById,
-  getPatientDocumentStream,
+  getPatientDocumentDownloadUrl,
   uploadPatientDocument,
 } from "@/modules/patients/service";
 import {
@@ -30,16 +30,28 @@ const createdAppointmentIds: string[] = [];
 const META = { ipAddress: "127.0.0.1", userAgent: "vitest-phase2" };
 
 async function createSessionCtx(email: string) {
-  const user = await prisma.user.findUniqueOrThrow({ where: { email } });
+  const supabase = createSupabaseAdminClient();
+  const { data: user, error: userErr } = await supabase
+    .from("users")
+    .select("*")
+    .eq("email", email)
+    .single();
+  if (userErr || !user) throw new Error(`User not found: ${email}`);
+
   const tokenId = `p2-test-${crypto.randomUUID()}`;
-  const session = await prisma.userSession.create({
-    data: {
-      userId: user.id,
-      tokenId,
-      activeBranchId: user.allBranchesAccess ? null : user.defaultBranchId,
-      expiresAt: new Date(Date.now() + 3600_000),
-    },
-  });
+  const sessionId = crypto.randomUUID();
+  const { data: session, error: sessErr } = await supabase
+    .from("user_sessions")
+    .insert({
+      id: sessionId,
+      user_id: user.id,
+      token_id: tokenId,
+      active_branch_id: user.all_branches_access ? null : user.default_branch_id,
+      expires_at: new Date(Date.now() + 3600_000).toISOString(),
+    })
+    .select()
+    .single();
+  if (sessErr || !session) throw new Error(`Failed to create session: ${sessErr?.message}`);
   createdSessionIds.push(session.id);
   const ctx = await loadAuthContextBySessionToken(tokenId);
   if (!ctx) throw new Error(`Could not load session for ${email}`);
@@ -73,12 +85,18 @@ describe("PostgreSQL Integration: Phase 2 Patients, Doctors & Appointments", () 
   let dhaReceptionCtx: Awaited<ReturnType<typeof createSessionCtx>>;
 
   beforeAll(async () => {
-    const gulberg = await prisma.branch.findFirstOrThrow({
-      where: { code: "DV-LHR-01" },
-    });
-    const dha = await prisma.branch.findFirstOrThrow({
-      where: { code: "DV-LHR-02" },
-    });
+    const supabase = createSupabaseAdminClient();
+    const { data: gulberg } = await supabase
+      .from("branches")
+      .select("id")
+      .eq("code", "DV-LHR-01")
+      .single();
+    const { data: dha } = await supabase
+      .from("branches")
+      .select("id")
+      .eq("code", "DV-LHR-02")
+      .single();
+    if (!gulberg || !dha) throw new Error("Seeded branches not found");
     gulbergId = gulberg.id;
     dhaId = dha.id;
 
@@ -88,27 +106,19 @@ describe("PostgreSQL Integration: Phase 2 Patients, Doctors & Appointments", () 
   });
 
   afterAll(async () => {
+    const supabase = createSupabaseAdminClient();
     if (createdAppointmentIds.length > 0) {
-      await prisma.appointment.deleteMany({
-        where: { id: { in: createdAppointmentIds } },
-      });
+      await supabase.from("appointments").delete().in("id", createdAppointmentIds);
     }
     if (createdDoctorIds.length > 0) {
-      await prisma.doctor.deleteMany({
-        where: { id: { in: createdDoctorIds } },
-      });
+      await supabase.from("doctors").delete().in("id", createdDoctorIds);
     }
     if (createdPatientIds.length > 0) {
-      await prisma.patient.deleteMany({
-        where: { id: { in: createdPatientIds } },
-      });
+      await supabase.from("patients").delete().in("id", createdPatientIds);
     }
     if (createdSessionIds.length > 0) {
-      await prisma.userSession.deleteMany({
-        where: { id: { in: createdSessionIds } },
-      });
+      await supabase.from("user_sessions").delete().in("id", createdSessionIds);
     }
-    await prisma.$disconnect();
   });
 
   it("registers unique patients, blocks exact duplicates, shares across branches, and secures private documents", async () => {
@@ -191,16 +201,16 @@ describe("PostgreSQL Integration: Phase 2 Patients, Doctors & Appointments", () 
       META
     );
 
-    const streamRes = await getPatientDocumentStream(
+    const downloadRes = await getPatientDocumentDownloadUrl(
       gulbergAdminCtx,
       patient.id,
       doc.id
     );
-    expect(streamRes.buffer.equals(pdfPayload)).toBe(true);
+    expect(downloadRes.signedUrl).toContain("http");
 
     // DHA receptionist cannot download a Gulberg-branch document directly
     await expect(
-      getPatientDocumentStream(dhaReceptionCtx, patient.id, doc.id)
+      getPatientDocumentDownloadUrl(dhaReceptionCtx, patient.id, doc.id)
     ).rejects.toThrow(ForbiddenError);
 
     await deletePatientDocument(gulbergAdminCtx, patient.id, doc.id, META);

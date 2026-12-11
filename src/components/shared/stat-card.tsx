@@ -12,11 +12,11 @@ interface StatCardProps {
 }
 
 const toneClasses: Record<NonNullable<StatCardProps["tone"]>, string> = {
-  teal: "bg-teal-50 text-teal-700 border-teal-100",
-  blue: "bg-sky-50 text-sky-700 border-sky-100",
-  emerald: "bg-emerald-50 text-emerald-700 border-emerald-100",
-  amber: "bg-amber-50 text-amber-700 border-amber-100",
-  slate: "bg-slate-100 text-slate-700 border-slate-200",
+  teal: "bg-[#FAF8F4] text-[#9B7C44] border-border",
+  blue: "bg-[#FAF8F4] text-[#141413] border-border",
+  emerald: "bg-[#FAF8F4] text-[#9B7C44] border-border",
+  amber: "bg-[#FAF8F4] text-[#9B7C44] border-border",
+  slate: "bg-[#FAF8F4] text-[#57534A] border-border",
 };
 
 export function StatCard({
@@ -27,27 +27,27 @@ export function StatCard({
   tone = "teal",
 }: StatCardProps) {
   return (
-    <Card>
+    <Card className="border-border bg-white shadow-none">
       <CardContent className="p-5">
         <div className="flex items-start justify-between gap-3">
-          <div className="space-y-1 min-w-0">
-            <p className="text-xs font-medium uppercase tracking-wider text-muted-foreground">
+          <div className="space-y-1.5 min-w-0">
+            <p className="text-[11px] font-medium uppercase tracking-[0.12em] text-[#57534A]">
               {title}
             </p>
-            <p className="text-2xl font-bold tracking-tight text-slate-900">
+            <p className="font-heading text-2xl font-medium tabular-nums tracking-tight text-[#111110]">
               {value}
             </p>
             {subtitle && (
-              <p className="text-xs text-muted-foreground truncate">{subtitle}</p>
+              <p className="text-xs text-[#57534A] truncate">{subtitle}</p>
             )}
           </div>
           <div
             className={cn(
-              "flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border",
+              "flex h-9 w-9 shrink-0 items-center justify-center rounded-md border",
               toneClasses[tone]
             )}
           >
-            <Icon className="h-5 w-5" />
+            <Icon className="h-4 w-4" />
           </div>
         </div>
       </CardContent>

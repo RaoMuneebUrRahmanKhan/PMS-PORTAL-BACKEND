@@ -1,14 +1,22 @@
 import { NextResponse } from "next/server";
-import { prisma } from "@/lib/prisma";
+import { createSupabaseAdminClient } from "@/lib/supabase/server";
 
 export async function GET() {
   try {
-    await prisma.$queryRaw`SELECT 1`;
+    const supabase = createSupabaseAdminClient();
+    const { error } = await supabase
+      .from("organizations")
+      .select("id")
+      .limit(1);
+
+    if (error) {
+      throw error;
+    }
+
     return NextResponse.json({
       status: "ok",
       service: "davinci-dental-pms",
-      phase: 1,
-      database: "connected",
+      database: "supabase-connected",
       timestamp: new Date().toISOString(),
     });
   } catch {

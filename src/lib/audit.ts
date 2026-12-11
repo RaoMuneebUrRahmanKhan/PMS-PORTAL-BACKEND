@@ -1,7 +1,13 @@
-import type { Prisma, PrismaClient } from "@prisma/client";
-import { prisma } from "@/lib/prisma";
+import crypto from "node:crypto";
+import { createSupabaseAdminClient } from "@/lib/supabase/server";
 
-export type DbClient = PrismaClient | Prisma.TransactionClient;
+export type JsonValue =
+  | string
+  | number
+  | boolean
+  | null
+  | { [key: string]: JsonValue | undefined }
+  | JsonValue[];
 
 export interface AuditEntryInput {
   organizationId: string;
@@ -11,9 +17,9 @@ export interface AuditEntryInput {
   entityType: string;
   entityId?: string | null;
   summary: string;
-  previousValues?: Prisma.InputJsonValue | null;
-  newValues?: Prisma.InputJsonValue | null;
-  metadata?: Prisma.InputJsonValue | null;
+  previousValues?: Record<string, unknown> | JsonValue | null;
+  newValues?: Record<string, unknown> | JsonValue | null;
+  metadata?: Record<string, unknown> | JsonValue | null;
   ipAddress?: string | null;
   userAgent?: string | null;
 }
@@ -34,49 +40,52 @@ export function extractRequestMeta(headers?: Headers | null): RequestMeta {
   return { ipAddress, userAgent };
 }
 
-export async function recordAuditLog(
-  entry: AuditEntryInput,
-  db: DbClient = prisma
-) {
-  return db.auditLog.create({
-    data: {
-      organizationId: entry.organizationId,
-      branchId: entry.branchId ?? null,
-      actorUserId: entry.actorUserId ?? null,
+export async function recordAuditLog(entry: AuditEntryInput) {
+  const supabase = createSupabaseAdminClient();
+  const { data, error } = await supabase
+    .from("audit_logs")
+    .insert({
+      id: crypto.randomUUID(),
+      organization_id: entry.organizationId,
+      branch_id: entry.branchId ?? null,
+      actor_user_id: entry.actorUserId ?? null,
       action: entry.action,
-      entityType: entry.entityType,
-      entityId: entry.entityId ?? null,
+      entity_type: entry.entityType,
+      entity_id: entry.entityId ?? null,
       summary: entry.summary,
-      previousValues: entry.previousValues ?? undefined,
-      newValues: entry.newValues ?? undefined,
-      metadata: entry.metadata ?? undefined,
-      ipAddress: entry.ipAddress ?? null,
-      userAgent: entry.userAgent ?? null,
-    },
-  });
+      previous_values: entry.previousValues ?? null,
+      new_values: entry.newValues ?? null,
+      metadata: entry.metadata ?? null,
+      ip_address: entry.ipAddress ?? null,
+      user_agent: entry.userAgent ?? null,
+    })
+    .select()
+    .single();
+
+  if (error) {
+    throw new Error(`Failed to write audit log: ${error.message}`);
+  }
+  return data;
 }
 
 export async function nextSequenceCode(
   organizationId: string,
   key: string,
   fallbackPrefix: string,
-  padding = 4,
-  db: DbClient = prisma
+  padding = 4
 ): Promise<string> {
-  const counter = await db.sequenceCounter.upsert({
-    where: { organizationId_key: { organizationId, key } },
-    update: { currentValue: { increment: 1 } },
-    create: {
-      organizationId,
-      key,
-      prefix: fallbackPrefix,
-      currentValue: 1,
-      padding,
-    },
+  const supabase = createSupabaseAdminClient();
+  const { data, error } = await supabase.rpc("next_sequence_code", {
+    p_organization_id: organizationId,
+    p_key: key,
+    p_fallback_prefix: fallbackPrefix,
+    p_padding: padding,
   });
 
-  return `${counter.prefix}-${String(counter.currentValue).padStart(
-    counter.padding,
-    "0"
-  )}`;
+  if (error || typeof data !== "string") {
+    throw new Error(
+      `Failed to generate sequence code (${key}): ${error?.message ?? "Unknown error"}`
+    );
+  }
+  return data;
 }

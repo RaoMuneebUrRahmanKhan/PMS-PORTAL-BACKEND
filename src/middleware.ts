@@ -9,9 +9,10 @@ const PUBLIC_PATHS = ["/login", "/signup", "/forgot-password"];
 export default auth((req) => {
   const { pathname } = req.nextUrl;
 
-  // Always allow Auth.js endpoints and health check
+  // Always allow Auth.js endpoints, mobile patient APIs (Bearer JWT), and health check
   if (
     pathname.startsWith("/api/auth") ||
+    pathname.startsWith("/api/mobile/") ||
     pathname === "/api/health" ||
     pathname.startsWith("/_next") ||
     pathname.startsWith("/videos") ||

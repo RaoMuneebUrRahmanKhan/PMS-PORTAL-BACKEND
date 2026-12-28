@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import { createSupabaseAdminClient } from "@/lib/supabase/server";
+import { sendEmail, isSmtpConfigured } from "@/lib/email";
 import { hashPassword, verifyPassword } from "@/lib/password";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { recordAuditLog, type RequestMeta } from "@/lib/audit";
@@ -129,8 +130,27 @@ export async function requestPatientOtp(
     throw new Error(`Failed to store OTP: ${error.message}`);
   }
 
+  let deliveryStatus: "sent" | "provider_not_configured" | "failed" =
+    "provider_not_configured";
+
+  if (input.channel === "EMAIL" && isSmtpConfigured()) {
+    const emailResult = await sendEmail({
+      to: target,
+      subject: "DaVinci Dental — Your Verification Code",
+      text: `Your DaVinci Dental verification code is ${code}. It expires in 10 minutes. Do not share this code with anyone.`,
+      html: `<div style="font-family:sans-serif;max-width:480px;margin:0 auto;padding:24px;background:#FAF8F4;border:1px solid #E1DDD6;border-radius:12px;">
+        <h2 style="color:#141413;letter-spacing:0.08em;text-transform:uppercase;margin:0 0 8px;">DaVinci Dental</h2>
+        <p style="color:#57534A;font-size:14px;">Your one-time verification code is:</p>
+        <div style="font-size:28px;font-weight:700;letter-spacing:0.25em;color:#141413;background:#FFFFFF;border:1px solid #C9A96E;border-radius:8px;padding:14px;text-align:center;margin:16px 0;">${code}</div>
+        <p style="color:#7A7469;font-size:12px;">This code expires in 10 minutes. If you did not request this, you can safely ignore this email.</p>
+      </div>`,
+    });
+    deliveryStatus = emailResult.sent ? "sent" : "failed";
+  }
+
   return {
-    sent: true,
+    sent: deliveryStatus === "sent" || process.env.NODE_ENV !== "production",
+    deliveryStatus,
     channel: input.channel,
     expiresInSeconds: OTP_TTL_MS / 1000,
     ...(process.env.NODE_ENV !== "production" ? { devOtpPreview: code } : {}),

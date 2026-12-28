@@ -1,4 +1,5 @@
 import { recordAuditLog, type RequestMeta } from "@/lib/audit";
+import { hashPassword, verifyPassword } from "@/lib/password";
 import {
   ConflictError,
   ForbiddenError,
@@ -905,4 +906,67 @@ export async function listMobileFeedback(ctx: PatientAuthContext) {
 
   if (error) throw new Error(error.message);
   return data ?? [];
+}
+
+export async function deletePatientAccount(
+  ctx: PatientAuthContext,
+  password: string,
+  meta?: RequestMeta
+) {
+  const supabase = createSupabaseAdminClient();
+  const { data: account, error: fetchErr } = await supabase
+    .from("patient_accounts")
+    .select("id, password_hash, status")
+    .eq("id", ctx.patientAccountId)
+    .eq("patient_id", ctx.patientId)
+    .maybeSingle();
+
+  if (fetchErr || !account) {
+    throw new NotFoundError("Patient account not found.");
+  }
+
+  const valid = await verifyPassword(password, account.password_hash);
+  if (!valid) {
+    throw new ValidationError("Incorrect password. Account was not deleted.");
+  }
+
+  const nowIso = new Date().toISOString();
+  const revokedPasswordHash = await hashPassword(
+    crypto.randomBytes(32).toString("hex")
+  );
+  const anonymizedPhone = `deleted-${account.id.slice(0, 12)}`;
+
+  await Promise.all([
+    supabase
+      .from("patient_accounts")
+      .update({
+        status: "INACTIVE",
+        email: null,
+        phone: anonymizedPhone,
+        normalized_phone: anonymizedPhone,
+        password_hash: revokedPasswordHash,
+        updated_at: nowIso,
+      })
+      .eq("id", account.id),
+    supabase
+      .from("patient_sessions")
+      .update({ revoked_at: nowIso })
+      .eq("patient_account_id", account.id)
+      .is("revoked_at", null),
+    supabase
+      .from("patient_push_tokens")
+      .update({ is_active: false, updated_at: nowIso })
+      .eq("patient_id", ctx.patientId),
+    recordAuditLog({
+      organizationId: ctx.organizationId,
+      action: "MOBILE_ACCOUNT_DELETED",
+      entityType: "PatientAccount",
+      entityId: account.id,
+      summary: "Patient deleted their mobile app account via in-app self-service",
+      ipAddress: meta?.ipAddress,
+      userAgent: meta?.userAgent,
+    }),
+  ]);
+
+  return { deleted: true };
 }

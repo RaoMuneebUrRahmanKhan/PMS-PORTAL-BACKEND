@@ -104,3 +104,7 @@ export const mobileFeedbackSchema = z.object({
   subject: z.string().trim().max(140).optional(),
   comment: z.string().trim().min(3, "Please enter your message").max(2000),
 });
+
+export const mobileDeleteAccountSchema = z.object({
+  password: z.string().min(1, "Password is required to delete your account"),
+});

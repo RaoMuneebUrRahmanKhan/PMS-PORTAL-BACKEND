@@ -1,4 +1,5 @@
 import { recordAuditLog, type RequestMeta } from "@/lib/audit";
+import { sendPatientNotification } from "@/lib/expo-push";
 import { hashPassword, verifyPassword } from "@/lib/password";
 import {
   ConflictError,
@@ -328,10 +329,9 @@ export async function bookMobileAppointment(
     .single();
 
   await Promise.all([
-    supabase.from("patient_notifications").insert({
-      id: crypto.randomUUID(),
-      organization_id: ctx.organizationId,
-      patient_id: ctx.patientId,
+    sendPatientNotification({
+      organizationId: ctx.organizationId,
+      patientId: ctx.patientId,
       type: "APPOINTMENT_BOOKED",
       title: "Appointment Booked",
       body: `Appointment ${appointmentCode} has been scheduled.`,
@@ -434,10 +434,9 @@ export async function rescheduleMobileAppointment(
       to_status: "SCHEDULED",
       reason: input.reason ?? "Rescheduled by patient via mobile app",
     }),
-    supabase.from("patient_notifications").insert({
-      id: crypto.randomUUID(),
-      organization_id: ctx.organizationId,
-      patient_id: ctx.patientId,
+    sendPatientNotification({
+      organizationId: ctx.organizationId,
+      patientId: ctx.patientId,
       type: "APPOINTMENT_RESCHEDULED",
       title: "Appointment Rescheduled",
       body: `Appointment ${existing.appointment_code} has been rescheduled.`,
@@ -512,10 +511,9 @@ export async function cancelMobileAppointment(
       to_status: "CANCELLED",
       reason,
     }),
-    supabase.from("patient_notifications").insert({
-      id: crypto.randomUUID(),
-      organization_id: ctx.organizationId,
-      patient_id: ctx.patientId,
+    sendPatientNotification({
+      organizationId: ctx.organizationId,
+      patientId: ctx.patientId,
       type: "APPOINTMENT_CANCELLED",
       title: "Appointment Cancelled",
       body: `Appointment ${existing.appointment_code} has been cancelled.`,
@@ -969,4 +967,59 @@ export async function deletePatientAccount(
   ]);
 
   return { deleted: true };
+}
+
+export async function changePatientPassword(
+  ctx: PatientAuthContext,
+  currentPassword: string,
+  newPassword: string,
+  meta?: RequestMeta
+) {
+  const supabase = createSupabaseAdminClient();
+  const { data: account, error: fetchErr } = await supabase
+    .from("patient_accounts")
+    .select("id, password_hash")
+    .eq("id", ctx.patientAccountId)
+    .eq("patient_id", ctx.patientId)
+    .maybeSingle();
+
+  if (fetchErr || !account) {
+    throw new NotFoundError("Patient account not found.");
+  }
+
+  const valid = await verifyPassword(currentPassword, account.password_hash);
+  if (!valid) {
+    throw new ValidationError("Current password is incorrect.");
+  }
+
+  const nowIso = new Date().toISOString();
+  const nextHash = await hashPassword(newPassword);
+
+  await Promise.all([
+    supabase
+      .from("patient_accounts")
+      .update({
+        password_hash: nextHash,
+        password_changed_at: nowIso,
+        updated_at: nowIso,
+      })
+      .eq("id", account.id),
+    supabase
+      .from("patient_sessions")
+      .update({ revoked_at: nowIso })
+      .eq("patient_account_id", account.id)
+      .neq("id", ctx.sessionId)
+      .is("revoked_at", null),
+    recordAuditLog({
+      organizationId: ctx.organizationId,
+      action: "MOBILE_PASSWORD_CHANGED",
+      entityType: "PatientAccount",
+      entityId: account.id,
+      summary: "Patient changed their mobile account password",
+      ipAddress: meta?.ipAddress,
+      userAgent: meta?.userAgent,
+    }),
+  ]);
+
+  return { changed: true };
 }

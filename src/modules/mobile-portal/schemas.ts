@@ -108,3 +108,8 @@ export const mobileFeedbackSchema = z.object({
 export const mobileDeleteAccountSchema = z.object({
   password: z.string().min(1, "Password is required to delete your account"),
 });
+
+export const mobileChangePasswordSchema = z.object({
+  currentPassword: z.string().min(1, "Current password is required"),
+  newPassword: passwordPolicySchema,
+});

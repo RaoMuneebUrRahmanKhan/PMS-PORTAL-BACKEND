@@ -270,22 +270,25 @@ export async function bookMobileAppointment(
     scheduledStart.getTime() + durationMinutes * 60_000
   );
 
-  // Verify slot is actually available via doctor schedule/leaves
-  const dateStr = scheduledStart.toISOString().slice(0, 10);
-  const slotCheck = await getAvailableSlots(buildOrgReadAuthContext(ctx), {
-    doctorId: input.doctorId,
-    branchId: input.branchId,
-    date: dateStr,
-    durationMinutes,
-  });
+  // Verify slot is available unless patient explicitly requested a custom time
+  // (book_appointment_atomic still enforces zero doctor/patient overlap via advisory lock).
+  if (!input.isCustomTime) {
+    const dateStr = scheduledStart.toISOString().slice(0, 10);
+    const slotCheck = await getAvailableSlots(buildOrgReadAuthContext(ctx), {
+      doctorId: input.doctorId,
+      branchId: input.branchId,
+      date: dateStr,
+      durationMinutes,
+    });
 
-  const matchingSlot = slotCheck.slots.find(
-    (s) => s.startIso === scheduledStart.toISOString() && s.status === "AVAILABLE"
-  );
-  if (!matchingSlot) {
-    throw new ConflictError(
-      "The selected time slot is no longer available. Please pick another slot."
+    const matchingSlot = slotCheck.slots.find(
+      (s) => s.startIso === scheduledStart.toISOString() && s.status === "AVAILABLE"
     );
+    if (!matchingSlot) {
+      throw new ConflictError(
+        "The selected time slot is no longer available. Please pick another slot."
+      );
+    }
   }
 
   const appointmentId = crypto.randomUUID();

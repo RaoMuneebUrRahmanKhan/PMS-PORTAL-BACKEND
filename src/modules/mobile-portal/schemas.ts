@@ -61,6 +61,7 @@ export const mobileBookAppointmentSchema = z.object({
     .default("INITIAL_CONSULTATION"),
   scheduledStart: z.string().datetime(),
   durationMinutes: z.number().int().min(15).max(180).optional(),
+  isCustomTime: z.boolean().optional(),
   reason: z.string().trim().max(300).optional(),
   notes: z.string().trim().max(1000).optional(),
 });
